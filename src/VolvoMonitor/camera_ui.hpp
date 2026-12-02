@@ -1,9 +1,12 @@
 #pragma once
 #include "lvgl.h"
 
-typedef void (*CameraCallback)(uint8_t camera_id);
+// Camera bar: the metal column on the left with one large button per camera input
+// (rear high, rear low, front high, front low). The selected one is lit. Visible on every page.
+void create_camera_bar(lv_obj_t *scr, lv_coord_t x, lv_coord_t w, lv_coord_t h);
 
-void setup_camera_tab(lv_obj_t *parent, int disp_w, int disp_h);
+// Lights the button of camera idx (0-3) and sends the selection
+void camera_bar_select(uint8_t idx);
 
-// Register callback fired when a button is selected
-void camera_ui_set_callback(CameraCallback cb);
+// Currently selected camera (0-3)
+uint8_t camera_bar_selected();

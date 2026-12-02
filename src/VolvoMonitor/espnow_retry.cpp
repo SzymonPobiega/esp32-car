@@ -21,6 +21,12 @@ struct PeerCache {
   volatile bool fail_seen = false;       // for debug if you want
   uint8_t retries_left = 0;
   uint32_t next_retry_ms = 0;
+
+  // millis() of the last acknowledged send (0 = never): the peer is reachable
+  volatile uint32_t last_ack_ms = 0;
+  // A probe is in flight: its result updates last_ack_ms but never triggers a retry of the
+  // cached command (that would replay an old light state)
+  volatile bool probe_pending = false;
 };
 
 PeerCache peers[MAX_PEERS];
@@ -72,7 +78,14 @@ void on_send_cb(const wifi_tx_info_t *info, esp_now_send_status_t status) {
   int idx = find_peer(dst);
   if (idx < 0) return;
 
+  if (peers[idx].probe_pending) {
+    peers[idx].probe_pending = false;
+    if (status == ESP_NOW_SEND_SUCCESS) peers[idx].last_ack_ms = millis();
+    return;
+  }
+
   if (status == ESP_NOW_SEND_SUCCESS) {
+    peers[idx].last_ack_ms = millis();
     // success: clear any pending retry state
     peers[idx].retry_pending = false;
     peers[idx].retries_left = 0;
@@ -148,4 +161,19 @@ void espnow_retry_poll() {
     // keep retry_pending true; callback will clear it on success
     (void)err;
   }
+}
+const volatile uint32_t *espnow_ack_time(const uint8_t *peer_mac) {
+  int idx = find_or_alloc_peer(peer_mac);
+  static const volatile uint32_t never = 0;
+  return idx < 0 ? &never : &peers[idx].last_ack_ms;
+}
+
+esp_err_t espnow_send_probe(const uint8_t *peer_mac, const uint8_t *data, size_t len) {
+  int idx = find_or_alloc_peer(peer_mac);
+  if (idx < 0) return ESP_ERR_NO_MEM;
+  if (peers[idx].retry_pending) return ESP_OK;   // a command is being retried: it shows the link too
+  peers[idx].probe_pending = true;
+  esp_err_t err = esp_now_send(peer_mac, data, len);
+  if (err != ESP_OK) peers[idx].probe_pending = false;
+  return err;
 }

@@ -12,11 +12,13 @@ flowchart LR
   JBD["JBD BMS"] -- "BLE GATT" --> BC["BmsConnector"]
   ELM["ELM327 BLE dongle"] -- "BLE GATT (serial)" --> OC["ObdConnector"]
   WT["WT901BLE68 IMU"] -- "BLE GATT" --> GC["GyroConnector"]
+  PS["ALLPOWERS R600 (optional)"] -- "BLE GATT" --> PC["PowerConnector (in testing)"]
   ECU["Engine + transmission ECUs"] -- "OBD-II CAN" --> ELM
   TC -- "ESP-NOW unicast<br/>TPMS" --> C6["EspNowUartBridge<br/>ESP32-C6 modem"]
   BC -- "ESP-NOW unicast<br/>BMS" --> C6
   OC -- "ESP-NOW unicast<br/>OBD" --> C6
   GC -- "ESP-NOW unicast<br/>GYRO_ANGLE" --> C6
+  PC -- "ESP-NOW unicast<br/>POWER_STATION" --> C6
   C6 -- "UART 115200<br/>AA 55 frames + CRC" --> P4["ToyotaMonitor<br/>ESP32-P4"]
 ```
 
@@ -28,6 +30,7 @@ flowchart LR
 | [BmsConnector](src/BmsConnector/README.md) | ESP32 | House battery gateway | BLE GATT to JBD BMS | ESP-NOW unicast to the modem |
 | [ObdConnector](src/ObdConnector/README.md) | ESP32 | Transmission and boost readings | BLE ELM327 dongle | ESP-NOW unicast to the modem |
 | [GyroConnector](src/GyroConnector/README.md) | ESP32 | Attitude gateway | BLE GATT to WT901 | ESP-NOW unicast to the modem |
+| [PowerConnector](src/PowerConnector/README.md) | ESP32 | In testing, to replace BmsConnector: BMS and the optional power station on one board | BLE GATT to the JBD BMS and the ALLPOWERS R600 | ESP-NOW unicast to the modem |
 | [EspNowUartBridge](src/EspNowUartBridge/README.md) | ESP32-C6 (on the P4 board) | ESP-NOW modem | ESP-NOW | UART to the P4 |
 | [ToyotaMonitor](src/ToyotaMonitor/README.md) | ESP32-P4, 480×800 MIPI-DSI | Dashboard | UART from the modem | Display |
 | [CarHub](https://github.com/SzymonPobiega/meshtastic-firmware/blob/carhub/src/modules/CarHub/README.md) | LilyGO T-Beam (ESP32, LoRa 868 MHz), always powered | LoRa gateway: status and heater control from a phone or Home Assistant over Meshtastic | ESP-NOW copies from the connectors; BLE to the BMS, gyro and TPMS while the ignition is off; Meshtastic direct messages | Meshtastic direct messages; ESP-NOW heater commands |
@@ -51,7 +54,9 @@ ToyotaMonitor has four tabs (TYRES, GYRO, TRANS, HEAT), a diagnostics page behin
 
 ## Remote access (CarHub)
 
-The CarHub, an always-powered LilyGO T-Beam running Meshtastic with a custom module, makes the car reachable over LoRa: from a phone through a Meshtastic node such as a RAK WisMesh Tag, and later from Home Assistant through a Meshtastic node at home. Every connector also sends it a copy of its packets. With the ignition off, when the BMS, gyro and TPMS connectors are unpowered, it reads those sensors over BLE itself; it keeps off a sensor whose connector it has heard recently, so the connectors get their sensors back when the ignition comes on. It answers text commands (`status`, `heat on`, `morning 06:30`, ...) sent as Meshtastic direct messages from authorised nodes, and sends alerts (heater started or stopped, low house battery, ignition on or off). The module lives in a Meshtastic fork; see its [README](https://github.com/SzymonPobiega/meshtastic-firmware/blob/carhub/src/modules/CarHub/README.md).
+The CarHub, an always-powered LilyGO T-Beam running Meshtastic with a custom module, makes the car reachable over LoRa: from a phone through a Meshtastic node such as a RAK WisMesh Tag, and from Home Assistant through a Meshtastic node at home (a LilyGO T3). Every connector also sends it a copy of its packets. With the ignition off, when the BMS, gyro and TPMS connectors are unpowered, it reads those sensors over BLE itself; it keeps off a sensor whose connector it has heard recently, so the connectors get their sensors back when the ignition comes on. It answers text commands (`status`, `heat on`, `morning 06:30`, ...) sent as Meshtastic direct messages from authorised nodes, and sends alerts (heater started or stopped, low house battery, ignition on or off). The module lives in a Meshtastic fork; see its [README](https://github.com/SzymonPobiega/meshtastic-firmware/blob/carhub/src/modules/CarHub/README.md).
+
+Home Assistant polls the CarHub's machine-readable `ha` status every 10 minutes (every 2 while the heater burns) and controls the heater with the same text commands; the package, the dashboard and the setup are in [src/HomeAssistant](src/HomeAssistant/README.md).
 
 ## Communication links
 
@@ -59,6 +64,7 @@ The CarHub, an always-powered LilyGO T-Beam running Meshtastic with a custom mod
 | --- | --- | --- | --- | --- |
 | TPMS sensors → TpmsConnector | BLE advertising (active scan) | Name prefix `TPMS` | Vendor advert, fixed offsets | 120 s scans restarted every 5 s |
 | JBD BMS → BmsConnector | BLE GATT notify + write (FF00/FF01/FF02) | `Vehicle::BMS_BLE_MAC` (public) | JBD `DD … 77` frames | State machine, 5 s retry |
+| ALLPOWERS R600 → PowerConnector | BLE GATT notify + write (FFF0/FFF1/FFF2), no pairing | `Vehicle::POWER_STATION_BLE_MAC` (public) | `A5 65` frames, XOR check | Optional: 30 s retry; status request every 20 s; reconnect after 15 s without frames |
 | ELM327 dongle → ObdConnector | BLE GATT serial service (auto-detected) | Name / known ELM service, or `Vehicle::OBD_DONGLE_MAC` | ELM327 text commands, `>` prompt | Rescan on disconnect; value cleared after 3 failed reads |
 | Connectors → modem | ESP-NOW unicast | `Vehicle::DISPLAY_MAC`, `Vehicle::BMS_DEST_MAC` (both the modem) | Packed struct | Radio ACK; pings every 1–5 s |
 | Connectors → CarHub | ESP-NOW unicast, a copy of each packet | `Vehicle::CARHUB_MAC` | Packed struct | None (the CarHub keeps the latest value with its age) |

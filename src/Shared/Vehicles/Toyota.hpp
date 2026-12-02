@@ -17,6 +17,12 @@ namespace Vehicle {
   // Single display, so BMS goes straight to the modem (acknowledged, with retries)
   inline constexpr const uint8_t (&BMS_DEST_MAC)[6] = MODEM_MAC;
 
+  // The only sender whose maintenance (OTA) commands connectors accept: the dashboard via the modem
+  inline constexpr const uint8_t (&MAINTENANCE_SENDER_MAC)[6] = MODEM_MAC;
+
+  // PowerConnector's current, Redarc and power station packets
+  inline constexpr const uint8_t (&POWER_DEST_MAC)[6] = MODEM_MAC;
+
   // Connectors the dashboard sends commands to through the modem (heater and phone-release
   // commands, and the OTA maintenance command for all of them). Same MACs as in boards.json.
   inline constexpr uint8_t HEATER_CONNECTOR_MAC[] = { 0xD4, 0xE9, 0xF4, 0xE6, 0xCC, 0x90 };
@@ -37,6 +43,12 @@ namespace Vehicle {
 
   // WitMotion WT901BLE68 (static random address); empty = GyroConnector stays idle
   inline constexpr const char *GYRO_BLE_MAC = "db:dd:a8:10:0b:fa";
+
+  // PowerConnector devices; empty = not in this vehicle.
+  // ALLPOWERS R600 power station ("AP R600 V2.0"), moves between the vehicles (optional)
+  inline constexpr const char *POWER_STATION_BLE_MAC = "8B:27:50:65:46:12";
+  inline constexpr const char *CURRENT_BLE_MAC = "";
+  inline constexpr const char *REDARC_BLE_MAC = "";
 
   // OBD dongle; empty = auto-detect by name / known ELM service
   inline constexpr const char *OBD_DONGLE_MAC = "";

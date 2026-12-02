@@ -36,6 +36,7 @@ Every module is an Arduino sketch in `src/`. Each has its own README.
 | [BmsConnector](src/BmsConnector/README.md) | JBD battery BMS (BLE) → ESP-NOW | ✓ | ✓ |
 | [GyroConnector](src/GyroConnector/README.md) | WitMotion WT901 IMU (BLE) → ESP-NOW | ✓ | ✓ |
 | [ObdConnector](src/ObdConnector/README.md) | ELM327 BLE OBD-II dongle → ESP-NOW | | ✓ |
+| [PowerConnector](src/PowerConnector/README.md) | All power devices on one board (BLE) → ESP-NOW: BMS, REDARC charger, 24 V current sensor, ALLPOWERS power station | ✓ (in testing) | ✓ (in testing) |
 | [ToyotaMonitor](src/ToyotaMonitor/README.md) | Toyota dashboard (ESP32-P4) | | ✓ |
 | [EspNowUartBridge](src/EspNowUartBridge/README.md) | ESP-NOW modem on the C6 next to the P4 | | ✓ |
 | [VolvoMonitor](src/VolvoMonitor/README.md) | Volvo dashboard (ESP32-S3) | ✓ | |
@@ -82,6 +83,9 @@ Every packet is a `PACKED` struct of little-endian integers whose first field is
 | `0x08` WORKLIGHT_STATUS | `WorkLightsStatusPacket` | 10 | relay1–relay4 (0/1) | VolvoWorkLightsController |
 | `0x09` LIGHT_SWITCH | `LightsSwitchPacket` | 6 | zone 1–4, state 0/1 | Volvo displays |
 | `0x0A` LIGHT_STATUS | `LightsStatusPacket` | 10 | zone1–zone4 (0/1) | ShellyConnector |
+| `0x11` CURRENT | `CurrentPacket` | 8 | deci_amps (0.1 A, signed), deci_volts (0.1 V), flags (raw direction byte) | PowerConnector |
+| `0x12` POWER_STATION | `PowerStationPacket` | 12 | soc (%), input W, output W, remaining (min), outputs (DC/AC/light bits) | PowerConnector |
+| `0x13` REDARC | `RedarcPacket` | 18 | stage, mode, DC in / solar / output volts (0.01 V) and amps (0.01 A); `INT16_MIN` = n/a | PowerConnector |
 | `0x0B` OBD | `ObdPacket` | 18 | status, gear, lockup, ATF pan/outlet (°C), MAP, baro (kPa), boost (0.01 bar) | ObdConnector |
 
 ### UART links
@@ -103,7 +107,7 @@ A profile holds the ESP-NOW destination of each connector (`DISPLAY_MAC`, `BMS_D
 The vehicle is chosen at build time:
 
 - **Single-vehicle sketches** (ToyotaMonitor, ObdConnector, VolvoMonitor, VolvoControlPanel) define their vehicle in their `ContractsInclude.hpp`.
-- **Shared connectors** (TpmsConnector, BmsConnector, GyroConnector) get it from the build: `-DVEHICLE_TOYOTA` or `-DVEHICLE_VOLVO`. Building one without a vehicle fails with an `#error`, so a connector can't be flashed with the wrong car's addresses by accident. For Arduino IDE builds, uncomment one line in [`src/Shared/VehicleSelect.hpp`](src/Shared/VehicleSelect.hpp).
+- **Shared connectors** (TpmsConnector, BmsConnector, GyroConnector, PowerConnector) get it from the build: `-DVEHICLE_TOYOTA` or `-DVEHICLE_VOLVO`. Building one without a vehicle fails with an `#error`, so a connector can't be flashed with the wrong car's addresses by accident. For Arduino IDE builds, uncomment one line in [`src/Shared/VehicleSelect.hpp`](src/Shared/VehicleSelect.hpp).
 
 Each shared connector prints its vehicle at boot, e.g. `BMS gateway (Toyota)`.
 

@@ -1,3 +1,10 @@
+// VolvoMonitor: the 5" dashboard in the Volvo's cab (JC8048W550C, ESP32-S3, 800x480).
+//
+// Fallout look shared with ToyotaMonitor: camera buttons in a metal bar on the left, tab
+// buttons on the right, the CRT with the pages between them and the battery / connector status
+// bar under it. Pages: TYRES, GYRO, LIGHTS and the self-check behind the cog. After a passed
+// self-check the dashboard cycles TYRES and GYRO every 30 s until a tab is picked.
+
 #include <Arduino.h>
 #include "lvgl.h"
 #include <esp_display_panel.hpp>
@@ -5,683 +12,591 @@
 #include <esp_mac.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include "ContractsInclude.hpp"
+#include "fo_theme.hpp"
 #include "gauge_ui.hpp"
 #include "tpms_data.hpp"
 #include "attitude_ui.hpp"
-#include "compas_ui.hpp"
-#include "pitch.c"
-#include "roll.c"
-#include "gyro_data.hpp"
+#include "bms_ui.hpp"
+#include "link_indicator.hpp"
 #include "camera_ui.hpp"
+#include "lights_ui.hpp"
+#include "diag_ui.hpp"
 #include "espnow_retry.hpp"
-#include "energy_ui.hpp"
+#include "volvo_io.hpp"
+#include "sound.hpp"
 
 using namespace esp_panel::board;
 using namespace esp_panel::drivers;
-using namespace tpms;
-using namespace gyro;
-using namespace CamperUI;
-
-static portMUX_TYPE g_bmsMux = portMUX_INITIALIZER_UNLOCKED;
-static Contracts::BmsPacket g_pendingBms = {};
-static bool g_bmsPending = false;
-
-static portMUX_TYPE g_lightsMux = portMUX_INITIALIZER_UNLOCKED;
-static Contracts::WorkLightsStatusPacket g_pendingWorkLights = {};
-static bool g_workLightsPending = false;
-static Contracts::LightsStatusPacket g_pendingLights = {};
-static bool g_lightsPending = false;
-
-static void onLightChanged(CamperUI::LightGroup group, uint8_t idx, bool on)
-{
-  Serial.printf("Light group=%u idx=%u -> %s\n",
-                (unsigned)group, (unsigned)idx, on ? "ON" : "OFF");
-
-  esp_err_t res;
-  if (group == CamperUI::LightGroup::Interior) {
-    Contracts::LightsSwitchPacket pkt;
-    pkt.type = Contracts::TYPE_LIGHT_SWITCH;
-    pkt.zone = (int16_t)idx + 1;
-    pkt.state = (int16_t)on;
-    res = espnow_send_cached(Vehicle::SHELLY_BRIDGE_MAC, (uint8_t*)&pkt, sizeof(pkt));
-  } else {
-    Contracts::WorkLightsSwitchPacket pkt;
-    pkt.type = Contracts::TYPE_WORKLIGHT_SWITCH;
-    pkt.input = (int16_t)idx + 1;
-    pkt.state = (int16_t)on;
-    res = espnow_send_cached(Vehicle::LILYGO_WORKLIGHT_MAC, (uint8_t*)&pkt, sizeof(pkt));
-  }
-
-  if (res != ESP_OK) {
-    Serial.print("ESP-NOW send: ERR ");
-    Serial.println(res);
-  }
-}
 
 #if LV_COLOR_DEPTH != 16
 #error "Set LV_COLOR_DEPTH to 16 (RGB565) in lv_conf.h"
 #endif
 
-// Keep these somewhere global if you need to update them later
-static AttitudeUI pitch_ui;
-static AttitudeUI roll_ui;
-static compass_strip_t g_compass;
+// ---------------------------------------------------------------------------------------------
+// Radio side (volvo_io.hpp)
 
-extern const lv_img_dsc_t pitch_img;
-extern const lv_img_dsc_t roll_img;
+volatile uint32_t gyro_last_update = 0;
+volatile uint32_t worklights_last_update = 0;
+volatile uint32_t lights_last_update = 0;
+const volatile uint32_t *camera_ack_ms = nullptr;
+const volatile uint32_t *bridge_ack_ms = nullptr;
+volatile int16_t worklight_state[4] = { 0, 0, 0, 0 };
+bool espnow_ready = false;
+
+// The camera controller switches on any packet, so its keep-alive repeats the selection; the
+// Shelly bridge forwards only LIGHT_SWITCH, so it gets the (otherwise unused) keep-alive type.
+// Both keep-alives exist for their acknowledgement, which drives the CAM and LIGHT lamps.
+static const uint32_t KEEPALIVE_MS = 5000;
+
+// ESP-NOW callbacks run on the Wi-Fi task; LVGL is only touched from loop(), so packets for
+// the UI wait here
+static portMUX_TYPE rx_mux = portMUX_INITIALIZER_UNLOCKED;
+static Contracts::BmsPacket pending_bms;
+static bool bms_pending = false;
+static float pending_pitch, pending_roll;
+static bool gyro_pending = false;
+static Contracts::WorkLightsStatusPacket pending_work;
+static bool work_pending = false;
+static Contracts::LightsStatusPacket pending_lights;
+static bool lights_pending = false;
+
+void send_worklight(uint8_t idx, bool on)
+{
+  Contracts::WorkLightsSwitchPacket p = { Contracts::TYPE_WORKLIGHT_SWITCH, (int16_t)(idx + 1), (int16_t)on };
+  espnow_send_cached(Vehicle::LILYGO_WORKLIGHT_MAC, (uint8_t *)&p, sizeof(p));
+  Serial.printf("Exterior light %u -> %s\n", idx + 1, on ? "on" : "off");
+}
+
+void send_interior_light(uint8_t idx, bool on)
+{
+  Contracts::LightsSwitchPacket p = { Contracts::TYPE_LIGHT_SWITCH, (int16_t)(idx + 1), (int16_t)on };
+  espnow_send_cached(Vehicle::SHELLY_BRIDGE_MAC, (uint8_t *)&p, sizeof(p));
+  Serial.printf("Interior light %u -> %s\n", idx + 1, on ? "on" : "off");
+}
+
+void select_camera(uint8_t idx)
+{
+  Contracts::CameraSelectPacket p = { Contracts::TYPE_CAMERA_SELECT, (int16_t)(idx + 1) };
+  espnow_send_cached(Vehicle::LILYGO_CAMERA_MAC, (uint8_t *)&p, sizeof(p));
+  Serial.printf("Camera %u\n", idx + 1);
+}
+
+static void send_keepalives()
+{
+  Contracts::CameraSelectPacket cam = { Contracts::TYPE_CAMERA_SELECT, (int16_t)(camera_bar_selected() + 1) };
+  espnow_send_probe(Vehicle::LILYGO_CAMERA_MAC, (uint8_t *)&cam, sizeof(cam));
+  int16_t keepalive = Contracts::TYPE_SHELLY_BRIDGE_KEEPALIVE;
+  espnow_send_probe(Vehicle::SHELLY_BRIDGE_MAC, (uint8_t *)&keepalive, sizeof(keepalive));
+}
+
+template <typename T>
+static bool is_packet(const uint8_t *data, int len, int16_t type)
+{
+  return len == (int)sizeof(T) && data[0] == (uint8_t)type;
+}
+
+static void on_espnow_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
+{
+  if (len < 2) return;
+  uint32_t now = millis();
+
+  if (is_packet<Contracts::TpmsPacket>(data, len, Contracts::TYPE_TPMS)) {
+    Contracts::TpmsPacket in;
+    memcpy(&in, data, sizeof(in));
+    tpms::TpmsPacket p = { in.sequence, in.sensorId, in.pressure, in.temp };
+    tpms::handleTpms(p);
+  } else if (is_packet<Contracts::GyroAnglePacket>(data, len, Contracts::TYPE_GYRO_ANGLE)) {
+    Contracts::GyroAnglePacket p;
+    memcpy(&p, data, sizeof(p));
+    portENTER_CRITICAL(&rx_mux);
+    pending_pitch = p.pitch_deg / 100.0f;
+    pending_roll = p.roll_deg / 100.0f;
+    gyro_pending = true;
+    portEXIT_CRITICAL(&rx_mux);
+    gyro_last_update = now;
+  } else if (is_packet<Contracts::BmsPacket>(data, len, Contracts::TYPE_BMS)) {
+    portENTER_CRITICAL(&rx_mux);
+    memcpy(&pending_bms, data, sizeof(pending_bms));
+    bms_pending = true;
+    portEXIT_CRITICAL(&rx_mux);
+  } else if (is_packet<Contracts::WorkLightsStatusPacket>(data, len, Contracts::TYPE_WORKLIGHT_STATUS)) {
+    Contracts::WorkLightsStatusPacket p;
+    memcpy(&p, data, sizeof(p));
+    worklight_state[0] = p.relay1;
+    worklight_state[1] = p.relay2;
+    worklight_state[2] = p.relay3;
+    worklight_state[3] = p.relay4;
+    portENTER_CRITICAL(&rx_mux);
+    pending_work = p;
+    work_pending = true;
+    portEXIT_CRITICAL(&rx_mux);
+    worklights_last_update = now;
+  } else if (is_packet<Contracts::LightsStatusPacket>(data, len, Contracts::TYPE_LIGHT_STATUS)) {
+    portENTER_CRITICAL(&rx_mux);
+    memcpy(&pending_lights, data, sizeof(pending_lights));
+    lights_pending = true;
+    portEXIT_CRITICAL(&rx_mux);
+    lights_last_update = now;
+  }
+}
+
+// Applies what the callback buffered to the UI (loop() task)
+static void apply_received()
+{
+  Contracts::BmsPacket bms;
+  Contracts::WorkLightsStatusPacket work;
+  Contracts::LightsStatusPacket lights;
+  float pitch = 0, roll = 0;
+  bool got_bms, got_gyro, got_work, got_lights;
+
+  portENTER_CRITICAL(&rx_mux);
+  got_bms = bms_pending;       bms = pending_bms;       bms_pending = false;
+  got_gyro = gyro_pending;     pitch = pending_pitch;   roll = pending_roll;  gyro_pending = false;
+  got_work = work_pending;     work = pending_work;     work_pending = false;
+  got_lights = lights_pending; lights = pending_lights; lights_pending = false;
+  portEXIT_CRITICAL(&rx_mux);
+
+  if (got_bms) bms_bar_update(bms);
+  if (got_gyro) attitude_update(pitch, roll);
+  if (got_work) {
+    int16_t r[4] = { work.relay1, work.relay2, work.relay3, work.relay4 };
+    for (int i = 0; i < 4; i++) lights_set_state(true, i, r[i]);
+  }
+  if (got_lights) {
+    int16_t z[4] = { lights.zone1, lights.zone2, lights.zone3, lights.zone4 };
+    for (int i = 0; i < 4; i++) lights_set_state(false, i, z[i]);
+  }
+}
+
+static bool init_espnow()
+{
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  Serial.printf("ESP-NOW (STA) MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed");
+    return false;
+  }
+  esp_now_register_recv_cb(on_espnow_recv);
+  if (!espnow_retry_init()) Serial.println("Retry layer init failed");
+
+  const uint8_t *peers[] = { Vehicle::LILYGO_CAMERA_MAC, Vehicle::LILYGO_WORKLIGHT_MAC, Vehicle::SHELLY_BRIDGE_MAC };
+  bool ok = true;
+  for (const uint8_t *peer : peers) {
+    esp_now_peer_info_t info = {};
+    memcpy(info.peer_addr, peer, 6);
+    info.channel = 0;   // current channel
+    info.encrypt = false;
+    if (esp_now_add_peer(&info) != ESP_OK) {
+      Serial.println("Failed to add an ESP-NOW peer");
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Display (ESP32_Display_Panel board support for the JC8048W550C)
 
 Board *board = nullptr;
-Touch *touch = nullptr; 
-LCD *lcd = nullptr;
+static LCD *lcd = nullptr;
+static Touch *touch = nullptr;
 
-// ---- LVGL glue ----
 static lv_disp_draw_buf_t draw_buf;
-static lv_color_t *buf1 = nullptr;
-static lv_color_t *buf2 = nullptr;
-static int lcd_w = 0, lcd_h = 0;
 
-static void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p) {
-  int32_t x = area->x1;
-  int32_t y = area->y1;
+// Render timing for tuning, toggled with T on the serial port: prints every lv_timer_handler
+// pass over 20 ms and how much of it went to copying into the frame buffer
+static bool report_refresh = false;
+static uint32_t flush_us = 0;
+
+static void disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p)
+{
+  uint32_t t0 = micros();
   int32_t w = area->x2 - area->x1 + 1;
   int32_t h = area->y2 - area->y1 + 1;
-  if (w <= 0 || h <= 0) {
-    lv_disp_flush_ready(disp);
-    return;
-  }
-
-  lcd->drawBitmap(x, y, w, h, reinterpret_cast<const uint8_t *>(color_p));
+  if (w > 0 && h > 0) lcd->drawBitmap(area->x1, area->y1, w, h, reinterpret_cast<const uint8_t *>(color_p));
+  flush_us += micros() - t0;
   lv_disp_flush_ready(disp);
 }
 
-static void my_touch_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data) {
-  if (!touch) {
-    data->state = LV_INDEV_STATE_RELEASED;
-    return;
-  }
-
-  // Read up to 1 point (you can read more if you want gestures)
-  esp_panel::drivers::TouchPoint p;
-  int n = touch->readPoints(&p, 1, 0);   // (points, max_points, timeout_ms)
-
-  if (n > 0) {
+static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+  TouchPoint p;
+  if (touch && touch->readPoints(&p, 1, 0) > 0) {
     data->state = LV_INDEV_STATE_PRESSED;
-
-    // --- coordinate transform for your LVGL SW rotation (ROT_90) ---
-    // physical: (p.x, p.y) in LCD coordinates (lcd_w x lcd_h)
-    // logical:  rotated 90° clockwise
-    int x = p.x;
-    int y = p.y;
-
-    data->point.x = x;
-    data->point.y = y;
-
+    data->point.x = p.x;
+    data->point.y = p.y;
   } else {
     data->state = LV_INDEV_STATE_RELEASED;
   }
 }
 
-void setup() {
-  Serial.begin(115200);
-  Serial.println("Volvo monitor");
-
+static void init_display()
+{
   board = new Board();
   assert(board->begin());
-
   lcd = board->getLCD();
-  if (!lcd) {
-    Serial0.println("LCD is not available");
-    while (true) { delay(1000); }
-  }
-
   touch = board->getTouch();
-
   if (auto bl = board->getBacklight()) {
     bl->on();
     bl->setBrightness(50);
   }
 
-  lcd_w = lcd->getFrameWidth();
-  lcd_h = lcd->getFrameHeight();
-  Serial0.printf("LCD: %dx%d\n", lcd_w, lcd_h);
+  int lcd_w = lcd->getFrameWidth();
+  int lcd_h = lcd->getFrameHeight();
+  Serial.printf("LCD: %dx%d\n", lcd_w, lcd_h);
 
   lv_init();
-
-  // Two line-buffers (40 lines each)
   const int lines = 40;
-  size_t buf_pixels = lcd_w * lines;
-  buf1 = (lv_color_t *)heap_caps_malloc(buf_pixels * sizeof(lv_color_t), MALLOC_CAP_8BIT);
-  buf2 = (lv_color_t *)heap_caps_malloc(buf_pixels * sizeof(lv_color_t), MALLOC_CAP_8BIT);
+  size_t px = lcd_w * lines;
+  // Rendering into internal RAM is much faster than into PSRAM; PSRAM only as a fallback
+  auto alloc = [](size_t bytes) {
+    void *p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return (lv_color_t *)(p ? p : heap_caps_malloc(bytes, MALLOC_CAP_8BIT));
+  };
+  lv_color_t *buf1 = alloc(px * sizeof(lv_color_t));
+  lv_color_t *buf2 = alloc(px * sizeof(lv_color_t));
   assert(buf1 && buf2);
-
-  lv_disp_draw_buf_init(&draw_buf, buf1, buf2, buf_pixels);
+  Serial.printf("Draw buffers %s, internal free %u\n",
+                esp_ptr_external_ram(buf2) ? "in PSRAM" : "internal",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  lv_disp_draw_buf_init(&draw_buf, buf1, buf2, px);
 
   static lv_disp_drv_t disp_drv;
   lv_disp_drv_init(&disp_drv);
   disp_drv.hor_res = lcd_w;
   disp_drv.ver_res = lcd_h;
-  disp_drv.flush_cb = my_disp_flush;
+  disp_drv.flush_cb = disp_flush;
   disp_drv.draw_buf = &draw_buf;
-
+  // The panel is mounted upside down
   disp_drv.sw_rotate = 1;
   disp_drv.rotated = LV_DISP_ROT_180;
-
   lv_disp_drv_register(&disp_drv);
 
   static lv_indev_drv_t indev_drv;
   lv_indev_drv_init(&indev_drv);
   indev_drv.type = LV_INDEV_TYPE_POINTER;
-  indev_drv.read_cb = my_touch_read;
+  indev_drv.read_cb = touch_read;
   lv_indev_drv_register(&indev_drv);
-    
-  // Get the (now valid) default display & its active screen
-  lv_disp_t *disp = lv_disp_get_default();
-  lv_obj_t *scr = lv_disp_get_scr_act(disp);
+}
 
-  int disp_w = lv_disp_get_hor_res(disp);
-  int disp_h = lv_disp_get_ver_res(disp);
+// ---------------------------------------------------------------------------------------------
+// Pages and the tab bar
 
-  // Screen background
-  lv_obj_set_style_bg_color(scr, lv_color_make(155, 155, 155), 0);
+// TYRES, GYRO and LIGHTS have tab buttons; the self-check sits behind the cog. Cycle mode
+// rotates the first kCyclePages. Room is left in the tab bar for DRIVE (tacho) and HEAT.
+enum Page { PAGE_TYRES, PAGE_GYRO, PAGE_LIGHTS, PAGE_DIAG, kPages };
+static const int kTabPages = 3;
+static const int kCyclePages = 2;
+static const char *const kTabNames[kTabPages] = { "TYRES", "GYRO", "LIGHTS" };
+static const uint32_t CYCLE_MS = 30000;
+
+static lv_obj_t *pages[kPages];
+static lv_obj_t *tab_buttons[kTabPages];
+static lv_obj_t *diag_button;
+static lv_obj_t *cycle_button;
+static lv_timer_t *cycle_timer;
+static int current_page = PAGE_TYRES;
+static bool cycling = false;
+
+static void show_page(int index)
+{
+  current_page = index;
+  if (index != PAGE_DIAG) diag_stop();   // leaving the self-check stops a run
+
+  for (int i = 0; i < kPages; i++) {
+    if (i == index) lv_obj_clear_flag(pages[i], LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(pages[i], LV_OBJ_FLAG_HIDDEN);
+  }
+  // The active tab's lamp is red, or yellow while cycling
+  for (int i = 0; i < kTabPages; i++) fo::metal_button_set(tab_buttons[i], i == index, cycling);
+  fo::metal_button_set(diag_button, index == PAGE_DIAG);
+}
+
+static void set_cycling(bool on)
+{
+  cycling = on;
+  fo::metal_button_set(cycle_button, on);
+  if (on) {
+    lv_timer_reset(cycle_timer);
+    lv_timer_resume(cycle_timer);
+  } else {
+    lv_timer_pause(cycle_timer);
+  }
+}
+
+static void cycle_timer_cb(lv_timer_t *)
+{
+  show_page(current_page >= kCyclePages - 1 ? 0 : current_page + 1);
+}
+
+// A manual pick ends cycle mode and stays on that tab
+static void tab_clicked_cb(lv_event_t *e)
+{
+  set_cycling(false);
+  show_page((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void cycle_clicked_cb(lv_event_t *)
+{
+  set_cycling(!cycling);
+  // The cycle doesn't include LIGHTS or the self-check
+  show_page(cycling && current_page >= kCyclePages ? 0 : current_page);
+}
+
+static void diagnostics_passed()
+{
+  set_cycling(true);
+  show_page(PAGE_TYRES);
+}
+
+static void start_diagnostics()
+{
+  set_cycling(false);
+  show_page(PAGE_DIAG);
+  diag_start(diagnostics_passed);
+}
+
+static void diag_clicked_cb(lv_event_t *)
+{
+  start_diagnostics();
+}
+
+// Swiping left / right steps through the tabs; like a tap it ends cycle mode
+static void gesture_cb(lv_event_t *)
+{
+  lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_get_act());
+  if (dir != LV_DIR_LEFT && dir != LV_DIR_RIGHT) return;
+  lv_indev_wait_release(lv_indev_get_act());   // a swipe that started on a button must not click it
+
+  int next;
+  if (current_page >= kTabPages) next = dir == LV_DIR_LEFT ? 0 : kTabPages - 1;
+  else next = (current_page + (dir == LV_DIR_LEFT ? 1 : kTabPages - 1)) % kTabPages;
+  set_cycling(false);
+  show_page(next);
+}
+
+static void create_tab_bar(lv_obj_t *scr)
+{
+  lv_obj_t *bar = fo::metal_panel(scr, fo::SCREEN_W - fo::SIDE_W, 0, fo::SIDE_W, fo::SCREEN_H);
+  lv_obj_set_style_pad_all(bar, 8, 0);
+  lv_obj_set_style_pad_row(bar, 10, 0);
+  lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  for (int i = 0; i < kTabPages; i++) {
+    tab_buttons[i] = fo::metal_button(bar, kTabNames[i], lv_pct(100), 0);
+    lv_obj_set_flex_grow(tab_buttons[i], 1);
+    lv_obj_add_event_cb(tab_buttons[i], tab_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+  }
+
+  // Cog (self-check) and loop (cycle mode) side by side under the tabs
+  lv_obj_t *row = fo::box(bar);
+  lv_obj_set_size(row, lv_pct(100), 64);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_coord_t w = (fo::SIDE_W - 16 - 8) / 2;
+  diag_button = fo::metal_button(row, LV_SYMBOL_SETTINGS, w, 64, false, &lv_font_montserrat_36);
+  lv_obj_add_event_cb(diag_button, diag_clicked_cb, LV_EVENT_CLICKED, nullptr);
+  cycle_button = fo::metal_button(row, LV_SYMBOL_LOOP, w, 64, false, &lv_font_montserrat_36);
+  lv_obj_add_event_cb(cycle_button, cycle_clicked_cb, LV_EVENT_CLICKED, nullptr);
+
+  cycle_timer = lv_timer_create(cycle_timer_cb, CYCLE_MS, nullptr);
+  lv_timer_pause(cycle_timer);
+}
+
+static void create_status_bar(lv_obj_t *scr)
+{
+  lv_obj_t *status_bar = create_bms_bar(scr, fo::MAIN_X, fo::SCREEN_H - fo::FOOTER_H, fo::MAIN_W, fo::FOOTER_H);
+
+  // Six lamps in two columns beside the battery counters
+  static lv_coord_t col_dsc[] = { LV_GRID_CONTENT, LV_GRID_CONTENT, LV_GRID_TEMPLATE_LAST };
+  static lv_coord_t row_dsc[] = { LV_GRID_CONTENT, LV_GRID_CONTENT, LV_GRID_CONTENT, LV_GRID_TEMPLATE_LAST };
+  lv_obj_t *links = fo::box(status_bar);
+  lv_obj_set_size(links, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_grid_dsc_array(links, col_dsc, row_dsc);
+  lv_obj_set_style_pad_row(links, 4, 0);
+  lv_obj_set_style_pad_column(links, 10, 0);
+  lv_obj_set_style_pad_hor(links, 10, 0);
+  lv_obj_set_style_pad_ver(links, 3, 0);
+  lv_obj_set_style_bg_color(links, fo::hex(0x2a2017), 0);
+  lv_obj_set_style_bg_opa(links, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(links, fo::hex(fo::EDGE), 0);
+  lv_obj_set_style_border_width(links, 2, 0);
+  lv_obj_set_style_radius(links, 6, 0);
+
+  struct Lamp { const char *name; const volatile uint32_t *last; uint32_t timeout_ms; };
+  // TPMS pings every 5 s; BMS and gyro send every second; the work lights report every 5 s;
+  // CAM and LIGHT are the acknowledgements of the 5 s keep-alives
+  const Lamp lamps[] = {
+    { "TPMS", &tpms::last_update, 15000 },        { "GYRO", &gyro_last_update, 10000 },
+    { "BMS", &bms_last_update, 10000 },           { "CAM", camera_ack_ms, 15000 },
+    { "LIGHT", bridge_ack_ms, 15000 },            { "WORK", &worklights_last_update, 15000 },
+  };
+  for (int i = 0; i < 6; i++) {
+    lv_obj_t *l = create_link_indicator(links, lamps[i].name, lamps[i].last, lamps[i].timeout_ms);
+    lv_obj_set_grid_cell(l, LV_GRID_ALIGN_START, i % 2, 1, LV_GRID_ALIGN_CENTER, i / 2, 1);
+  }
+}
+
+static void build_ui()
+{
+  fo::init();
+
+  lv_obj_t *scr = lv_scr_act();
+  lv_obj_set_style_bg_color(scr, fo::hex(fo::FRAME_DARK), 0);
   lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(scr, gesture_cb, LV_EVENT_GESTURE, nullptr);
 
-  /* Create the tabview as top-level */
-  lv_obj_t *tv = lv_tabview_create(lv_scr_act(), LV_DIR_RIGHT, 60);  // 50 = tab bar height
-  lv_obj_set_size(tv, disp_w, disp_h);
+  create_camera_bar(scr, 0, fo::SIDE_W, fo::SCREEN_H);
+  create_tab_bar(scr);
 
-  /* Create tabs */
-  lv_obj_t *tab1 = lv_tabview_add_tab(tv, "Tires");
-  lv_obj_t *tab2 = lv_tabview_add_tab(tv, "Gyro");
-  lv_obj_t *tab3 = lv_tabview_add_tab(tv, "Power");
-  lv_obj_t *tab4 = lv_tabview_add_tab(tv, "Camera");
+  lv_obj_t *main_panel = fo::metal_panel(scr, fo::MAIN_X, 0, fo::MAIN_W, fo::MAIN_H);
+  fo::add_rivets(main_panel);
+  lv_obj_t *glass = fo::crt(main_panel);
+  static const lv_coord_t page_pad[kPages] = { 6, 6, 10, 0 };
+  for (int i = 0; i < kPages; i++) {
+    pages[i] = fo::box(glass);
+    lv_obj_set_size(pages[i], lv_pct(100), lv_pct(100));
+    lv_obj_set_style_pad_all(pages[i], page_pad[i], 0);
+  }
+  create_tyres_page(pages[PAGE_TYRES]);
+  create_level_page(pages[PAGE_GYRO], &gyro_last_update);
+  create_lights_page(pages[PAGE_LIGHTS]);
+  create_diag_page(pages[PAGE_DIAG]);
 
-  lv_obj_t *content = lv_tabview_get_content(tv);
-  lv_obj_set_style_pad_all(content, 0, 0);
-  lv_obj_set_style_border_width(content, 0, 0);
+  create_status_bar(scr);
+  show_page(PAGE_TYRES);
+}
 
-  /* Remove padding/border from the tab page itself */
-  lv_obj_set_style_pad_all(tab1, 0, 0);
-  lv_obj_set_style_border_width(tab1, 0, 0);
-  lv_obj_set_style_radius(tab1, 0, 0);
+// ---------------------------------------------------------------------------------------------
+// Serial tools: 'S' screenshot, '1'..'4' show a page, 'X' made-up readings for layout checks
 
-    // ---- Tab1 content container (same as you already do) ----
-  lv_obj_t *cont = lv_obj_create(tab1);
+// "SNAPRLE <w> <h> <runs>\n", then <runs> x [count:2][RGB565:2], little endian. Run-length
+// encoded because the UART is slow and the screen is mostly flat colour.
+static void send_snapshot()
+{
+  static uint8_t *snap = nullptr;
+  uint32_t size = lv_snapshot_buf_size_needed(lv_scr_act(), LV_IMG_CF_TRUE_COLOR);
+  if (!snap) snap = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+  lv_img_dsc_t dsc;
+  if (!snap || lv_snapshot_take_to_buf(lv_scr_act(), LV_IMG_CF_TRUE_COLOR, &dsc, snap, size) != LV_RES_OK) {
+    Serial.println("SNAP failed");
+    return;
+  }
+  const uint16_t *px = (const uint16_t *)snap;
+  uint32_t n = dsc.header.w * dsc.header.h, runs = 0;
+  for (uint32_t i = 0; i < n;) {
+    uint32_t j = i + 1;
+    while (j < n && px[j] == px[i] && j - i < 0xFFFF) j++;
+    runs++;
+    i = j;
+  }
+  Serial.printf("SNAPRLE %d %d %u\n", dsc.header.w, dsc.header.h, (unsigned)runs);
+  uint8_t out[256];
+  size_t o = 0;
+  for (uint32_t i = 0; i < n;) {
+    uint32_t j = i + 1;
+    while (j < n && px[j] == px[i] && j - i < 0xFFFF) j++;
+    uint16_t count = j - i;
+    out[o++] = count & 0xFF; out[o++] = count >> 8;
+    out[o++] = px[i] & 0xFF; out[o++] = px[i] >> 8;
+    if (o == sizeof(out)) { Serial.write(out, o); o = 0; }
+    i = j;
+  }
+  if (o) Serial.write(out, o);
+  Serial.flush();
+}
 
-  lv_obj_clear_flag(tab1, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_clear_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
+static void demo_readings()
+{
+  static uint32_t seq = 1000000;
+  static const uint32_t pressure[] = { 245000, 242000, 260000, 258000, 251000, 175000 };
+  for (int i = 0; i < 6; i++) {
+    tpms::TpmsPacket p = { ++seq, Vehicle::TPMS_SENSORS[i], pressure[i], (int16_t)(1800 + 100 * i) };
+    tpms::handleTpms(p);
+  }
+  gyro_last_update = millis();
+  attitude_update(4.0f, -2.0f);
+  Contracts::BmsPacket b = { Contracts::TYPE_BMS, 1330, -420, 87, 19000, 180 };
+  bms_bar_update(b);
+  lights_set_state(false, 2, true);
+  lights_set_state(true, 0, true);
+}
 
-  lv_obj_set_size(cont, lv_pct(100), lv_pct(100));
-    // --- spacing ---
-  const int outer = 12;   // outer margin around the whole grid
-  const int gap   = 12;   // gap between cells
-  const int inset = 10;   // padding inside each cell (room for labels)
-
-  lv_obj_set_style_pad_all(cont, outer, 0);
-  lv_obj_set_style_pad_row(cont, gap, 0);
-  lv_obj_set_style_pad_column(cont, gap, 0);
-
-  // 3 columns, 2 rows
-  static lv_coord_t col_dsc[] = {
-    LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_FR(1),
-    LV_GRID_TEMPLATE_LAST
-  };
-  static lv_coord_t row_dsc[] = {
-    LV_GRID_FR(1), LV_GRID_FR(1),
-    LV_GRID_TEMPLATE_LAST
-  };
-  lv_obj_set_grid_dsc_array(cont, col_dsc, row_dsc);
-
-  // Compute usable cell size AFTER outer margin + gaps
-  int usable_w = disp_w - 2 * outer - 2 * gap;  // 3 cols => 2 internal gaps
-  int usable_h = disp_h - 2 * outer - 1 * gap;  // 2 rows => 1 internal gap
-
-  int cell_w = usable_w / 3;
-  int cell_h = usable_h / 2;
-
-  // Leave room around the gauge for your temp labels
-  int s = (min(cell_w, cell_h) - 2 * inset);
-  s = (s * 90) / 100;     // shrink a bit more (85%) to be safe
-
-  // Create 6 gauges: 2 rows x 3 columns
-  gauges.clear();
-  gauges.reserve(6);
-
-  for (int c = 0; c < 3; ++c) {
-    for (int r = 0; r < 2; ++r) {
-    // One container per cell
-      lv_obj_t *cell = lv_obj_create(cont);
-      lv_obj_remove_style_all(cell);
-
-      lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
-      lv_obj_set_style_border_width(cell, 0, 0);
-      lv_obj_set_style_pad_all(cell, inset, 0);          // <-- key
-      lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
-
-      lv_obj_set_size(cell, lv_pct(100), lv_pct(100));
-      lv_obj_set_grid_cell(cell,
-        LV_GRID_ALIGN_STRETCH, c, 1,
-        LV_GRID_ALIGN_STRETCH, r, 1);
-
-      GaugeUI g = create_pressure_gauge(cell, s);
-      gauges.push_back(g);
+static void handle_serial()
+{
+  while (Serial.available()) {
+    int c = Serial.read();
+    if (c == 'S') send_snapshot();
+    else if (c == 'X') demo_readings();
+    else if (c == 'T') report_refresh = !report_refresh;
+    else if (c == 'P') {
+      static const Sound *const clips[] = {
+        &snd_reactor_online, &snd_sensors_online, &snd_all_systems_nominal, nullptr
+      };
+      sound::play(clips);
+    }
+    else if (c >= '1' && c < '1' + kPages) {
+      set_cycling(false);
+      show_page(c - '1');
     }
   }
+}
 
-  /* Remove padding/border from the tab page itself */
-  lv_obj_set_style_pad_all(tab2, 0, 0);
-  lv_obj_set_style_border_width(tab2, 0, 0);
-  lv_obj_set_style_radius(tab2, 0, 0);
+// ---------------------------------------------------------------------------------------------
 
-  lv_obj_t *cont2 = lv_obj_create(tab2);
+void setup()
+{
+  Serial.begin(115200);
+  Serial.println("Volvo monitor");
 
-  lv_obj_clear_flag(tab2, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_clear_flag(cont2, LV_OBJ_FLAG_SCROLLABLE);
+  // First, so the always-on amp stops picking up noise from the floating pins
+  if (!sound::begin()) Serial.println("Sound init failed");
 
-  lv_obj_set_size(cont2, lv_pct(100), lv_pct(100));
-  lv_obj_set_style_pad_all(cont2, 0, 0);
-  lv_obj_set_style_border_width(cont2, 0, 0);
-  lv_obj_set_style_bg_opa(cont2, LV_OPA_TRANSP, 0);
-  lv_obj_clear_flag(cont2, LV_OBJ_FLAG_SCROLLABLE);
+  // Acknowledgement times for the CAM and LIGHT lamps (just bookkeeping, no radio yet)
+  camera_ack_ms = espnow_ack_time(Vehicle::LILYGO_CAMERA_MAC);
+  bridge_ack_ms = espnow_ack_time(Vehicle::SHELLY_BRIDGE_MAC);
 
-  setup_gyro_tab(cont2, disp_w, disp_h);
-
-  //Tab3 - energy
-
-  lv_obj_set_style_pad_all(tab3, 0, 0);
-  lv_obj_set_style_border_width(tab3, 0, 0);
-  lv_obj_set_style_radius(tab3, 0, 0);
-
-  lv_obj_t *cont3 = lv_obj_create(tab3);
-  lv_obj_clear_flag(tab3, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_clear_flag(cont3, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_set_size(cont3, lv_pct(100), lv_pct(100));
-  lv_obj_set_style_pad_all(cont3, 0, 0);
-  lv_obj_set_style_border_width(cont3, 0, 0);
-  lv_obj_set_style_bg_opa(cont3, LV_OPA_TRANSP, 0);
-
-  CamperUI::Callbacks camper_cb = {};
-  camper_cb.onLightChanged = onLightChanged;
-  // camper_cb.onAllOff = ...;
-  // camper_cb.onActuatorPressed = ...;
-  // camper_cb.onActuatorReleased = ...;
-
-  lv_obj_update_layout(tv);
-  lv_obj_update_layout(cont3);
-
-  lv_coord_t tab3_w = lv_obj_get_content_width(cont3);
-  lv_coord_t tab3_h = lv_obj_get_content_height(cont3);
-
-  CamperUI::init(cont3, tab3_w, tab3_h, camper_cb);
-
-    /* Remove padding/border from the tab page itself */
-  lv_obj_set_style_pad_all(tab4, 0, 0);
-  lv_obj_set_style_border_width(tab4, 0, 0);
-  lv_obj_set_style_radius(tab4, 0, 0);
-
-  lv_obj_t *cont4 = lv_obj_create(tab4);
-  lv_obj_clear_flag(tab4, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_clear_flag(cont4, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_set_size(cont4, lv_pct(100), lv_pct(100));
-  lv_obj_set_style_pad_all(cont4, 0, 0);
-  lv_obj_set_style_border_width(cont4, 0, 0);
-  lv_obj_set_style_bg_opa(cont4, LV_OPA_TRANSP, 0);
-
-  setup_camera_tab(cont4, disp_w, disp_h);
-  camera_ui_set_callback(on_camera_selected);
-
+  init_display();
+  build_ui();
   init_gauge_timer();
-  init_timer();
-  
-  if (!initEspNow())
-  {
-    Serial0.printf("ESP-NOW init failed"); 
-  }
 
-  if (!espnow_retry_init()) {
-    Serial.println("Retry layer init failed");
-  }
+  espnow_ready = init_espnow();
+  camera_bar_select(0);   // rear high at start, as before
 
-  on_camera_selected(0);
-
-  Serial0.printf("Setup complete"); 
+  start_diagnostics();
 }
 
-void on_camera_selected(uint8_t id)
+void loop()
 {
-  Serial.printf("Camera selected: %d\n", id);
-
-  switch(id)
-  {
-    case 0: Serial.println("Rear high"); break;
-    case 1: Serial.println("Rear low"); break;
-    case 2: Serial.println("Front high"); break;
-    case 3: Serial.println("Front low"); break;
-  }
-
-  Contracts::CameraSelectPacket pkt;
-  pkt.type = Contracts::TYPE_CAMERA_SELECT;
-  pkt.input  = (int16_t)id+1;
-
-  esp_err_t res = espnow_send_cached(Vehicle::LILYGO_CAMERA_MAC, (uint8_t*)&pkt, sizeof(pkt));
-  if (res != ESP_OK) {
-    Serial.print("ESP-NOW send: ");
-    Serial.println(res == ESP_OK ? "OK" : String("ERR ") + res);
-  }
-          
-}
-
-static void anim_all_cb(lv_timer_t *t)
-{
-  attitude_set_value(&pitch_ui, gyro::pitch_deg);
-  attitude_set_value(&roll_ui, gyro::roll_deg);
-  compass_strip_set_heading(&g_compass, gyro::yaw_deg);
-  compass_strip_set_altitude(&g_compass, gyro::height);
-}
-
-void init_timer()
-{
-    // one place to create the timer
-    lv_timer_create(anim_all_cb, 100, nullptr);
-}
-
-void setup_gyro_tab(lv_obj_t *cont, int disp_w, int disp_h)
-{
-  // IMPORTANT: enable grid layout
-  lv_obj_set_layout(cont, LV_LAYOUT_GRID);
-
-  // Optional: remove padding/gaps so you get full use of the screen
-  lv_obj_set_style_pad_all(cont, 0, 0);
-  lv_obj_set_style_pad_row(cont, 0, 0);
-  lv_obj_set_style_pad_column(cont, 0, 0);
-
-  static lv_coord_t col_dsc[] = {
-    LV_GRID_FR(1), LV_GRID_FR(1),
-    LV_GRID_TEMPLATE_LAST
-  };
-
-  // 3/4 top, 1/4 bottom
-  static lv_coord_t row_dsc[] = {
-    LV_GRID_FR(3),   // row 0: pitch + roll
-    LV_GRID_FR(1),   // row 1: controls
-    LV_GRID_TEMPLATE_LAST
-  };
-
-  lv_obj_set_grid_dsc_array(cont, col_dsc, row_dsc);
-
-  // ---- Panel containers that actually fill their grid cells ----
-  lv_obj_t *cell_pitch = lv_obj_create(cont);
-  lv_obj_remove_style_all(cell_pitch);
-  lv_obj_set_style_bg_opa(cell_pitch, LV_OPA_TRANSP, 0);
-  lv_obj_clear_flag(cell_pitch, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_size(cell_pitch, lv_pct(100), lv_pct(100));
-  lv_obj_set_grid_cell(cell_pitch,
-                       LV_GRID_ALIGN_STRETCH, 0, 1,
-                       LV_GRID_ALIGN_STRETCH, 0, 1);
-
-  lv_obj_t *cell_roll = lv_obj_create(cont);
-  lv_obj_remove_style_all(cell_roll);
-  lv_obj_set_style_bg_opa(cell_roll, LV_OPA_TRANSP, 0);
-  lv_obj_clear_flag(cell_roll, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_size(cell_roll, lv_pct(100), lv_pct(100));
-  lv_obj_set_grid_cell(cell_roll,
-                       LV_GRID_ALIGN_STRETCH, 1, 1,
-                       LV_GRID_ALIGN_STRETCH, 0, 1);
-
-  // ---- Compute size so each indicator fits in HALF the screen width ----
-  // Your indicator root width is W = 2 * size_px, height = size_px.
-  // Each panel is ~disp_w/2 wide. So we need 2*size_px <= panel_w * margin.
-  int panel_w = disp_w / 2;
-  int panel_h = (disp_h * 3) / 4;
-
-  // leave a little margin (10%)
-  int max_root_w = (panel_w * 90) / 100;
-  int max_root_h = (panel_h * 90) / 100;
-
-  int size_px = max_root_w / 2;          // because root W = 2*size_px
-  if(size_px > max_root_h) size_px = max_root_h;
-
-  // ---- Create indicators inside each panel ----
-  pitch_ui = create_attitude_indicator(cell_pitch, size_px);
-  attitude_set_center_image(&pitch_ui, &pitch_img);
-
-  roll_ui = create_attitude_indicator(cell_roll, size_px);
-  attitude_set_center_image(&roll_ui, &roll_img);
-
-  // Compass
-  // ---- Controls area (bottom row) spanning both columns ----
-  lv_obj_t *controls = lv_obj_create(cont);
-  lv_obj_remove_style_all(controls);
-  lv_obj_set_style_bg_opa(controls, LV_OPA_TRANSP, 0);
-  lv_obj_clear_flag(controls, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_size(controls, lv_pct(100), lv_pct(100));
-  lv_obj_set_grid_cell(controls,
-                      LV_GRID_ALIGN_STRETCH, 0, 2,
-                      LV_GRID_ALIGN_STRETCH, 1, 1);
-
-  // Make controls a 2-row grid:
-  // row 0 = compass (150px fixed)
-  // row 1 = your existing 2-cell controls (fills remaining space)
-  lv_obj_set_layout(controls, LV_LAYOUT_GRID);
-  static lv_coord_t ctrl_cols[] = { LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_TEMPLATE_LAST };
-  static lv_coord_t ctrl_rows[] = { 150, LV_GRID_FR(1), LV_GRID_TEMPLATE_LAST };
-  lv_obj_set_grid_dsc_array(controls, ctrl_cols, ctrl_rows);
-
-  // Optional: remove padding/gaps inside controls so compass fits cleanly
-  lv_obj_set_style_pad_all(controls, 0, 0);
-  lv_obj_set_style_pad_row(controls, 0, 0);
-  lv_obj_set_style_pad_column(controls, 0, 0);
-
-  // ---- Compass cell spanning both columns (row 0) ----
-  lv_obj_t *cell_compass = lv_obj_create(controls);
-  lv_obj_remove_style_all(cell_compass);
-  lv_obj_set_style_bg_opa(cell_compass, LV_OPA_TRANSP, 0);
-  lv_obj_clear_flag(cell_compass, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_size(cell_compass, lv_pct(100), lv_pct(100));
-  lv_obj_set_grid_cell(cell_compass,
-                      LV_GRID_ALIGN_STRETCH, 0, 2,   // span 2 columns
-                      LV_GRID_ALIGN_STRETCH, 0, 1);  // row 0
-
-  // after creating controls + cell_compass and setting grid cells:
-  lv_obj_update_layout(cont);
-  lv_obj_update_layout(controls);
-  lv_obj_update_layout(cell_compass);
-
-  lv_coord_t cw = lv_obj_get_width(cell_compass);
-  lv_coord_t ch = lv_obj_get_height(cell_compass);
-
-  compass_strip_create(&g_compass, cell_compass, 0, 0, cw, ch);
-}
-
-void onEspNowRecv(const esp_now_recv_info_t *info,
-                  const uint8_t *data, int len)
-{
-    if (len < 1) {
-      return;
-    }
-    uint8_t type = data[0];
-    Serial0.printf("ESP-NOW packet received. Type: %d Length: %d\n", type, len);
-    if (type == Contracts::TYPE_GYRO_ANGLE && len == (int)sizeof(Contracts::GyroAnglePacket))
-    {
-      Contracts::GyroAnglePacket pkt;
-      memcpy(&pkt, data, sizeof(pkt));
-      processGyroAngle(pkt);
-      return;
-    }
-    if (type == Contracts::TYPE_GYRO_HEIGHT && len == (int)sizeof(Contracts::GyroHeightPacket))
-    {
-      Contracts::GyroHeightPacket pkt;
-      memcpy(&pkt, data, sizeof(pkt));
-      processGyroHeight(pkt);
-      return;
-    }
-    if (type == Contracts::TYPE_TPMS && len == (int)sizeof(Contracts::TpmsPacket))
-    {
-      uint32_t now = millis();
-      Contracts::TpmsPacket pkt;
-      memcpy(&pkt, data, sizeof(pkt));
-      processTpms(pkt);
-      last_update = now;
-      return;
-    }
-    if (type == Contracts::TYPE_BMS && len == (int)sizeof(Contracts::BmsPacket))
-    {
-      Contracts::BmsPacket pkt;
-      memcpy(&pkt, data, sizeof(pkt));
-
-      // ESP-NOW callbacks run on the Wi-Fi task. LVGL must only be touched
-      // from the task that calls lv_timer_handler().
-      portENTER_CRITICAL(&g_bmsMux);
-      g_pendingBms = pkt;
-      g_bmsPending = true;
-      portEXIT_CRITICAL(&g_bmsMux);
-      //setDischargeCurrentA(67.0f);
-
-      // Serial.printf("BMS: SOC=%u, Remaining=%d Ah, Charge=%d A\n",
-      //             (unsigned)pkt.soc_percent,
-      //             pkt.remaining,
-      //             pkt.amps);
-
-      return;
-    }
-    if (type == Contracts::TYPE_WORKLIGHT_STATUS && len == (int)sizeof(Contracts::WorkLightsStatusPacket))
-    {
-      Contracts::WorkLightsStatusPacket pkt;
-      memcpy(&pkt, data, sizeof(pkt));
-
-      portENTER_CRITICAL(&g_lightsMux);
-      g_pendingWorkLights = pkt;
-      g_workLightsPending = true;
-      portEXIT_CRITICAL(&g_lightsMux);
-      return;
-    }
-    if (type == Contracts::TYPE_LIGHT_STATUS && len == (int)sizeof(Contracts::LightsStatusPacket))
-    {
-      Contracts::LightsStatusPacket pkt;
-      memcpy(&pkt, data, sizeof(pkt));
-
-      portENTER_CRITICAL(&g_lightsMux);
-      g_pendingLights = pkt;
-      g_lightsPending = true;
-      portEXIT_CRITICAL(&g_lightsMux);
-      return;
-    }
-}
-
-void onEspNowSent(const wifi_tx_info_t* tx_info, esp_now_send_status_t status) {
-    Serial.print("ESP-NOW send status: ");
-    Serial.println(status == ESP_NOW_SEND_SUCCESS ? "SUCCESS" : "FAIL");
-}
-
-bool initEspNow()
-{
-    WiFi.mode(WIFI_STA);
-    WiFi.disconnect();
-
-    uint8_t staMac[6];
-    esp_err_t err = esp_read_mac(staMac, ESP_MAC_WIFI_STA);
-    if (err != ESP_OK) {
-        Serial0.printf("esp_read_mac failed: %d\n", err);
-        return false;
-    }
-
-    char macStr[18];
-    snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
-             staMac[0], staMac[1], staMac[2],
-             staMac[3], staMac[4], staMac[5]);
-
-    Serial0.print("ESP-NOW (STA) MAC: ");
-    Serial0.println(macStr);
-
-    if (esp_now_init() != ESP_OK) {
-        Serial0.println("ESP-NOW init failed!");
-        return false;
-    }
-
-    esp_now_register_recv_cb(onEspNowRecv);
-    esp_now_register_send_cb(onEspNowSent);
-
-    // Add peer (your ESP32-S3)
-    esp_now_peer_info_t peerInfo = {};
-    memcpy(peerInfo.peer_addr, Vehicle::LILYGO_CAMERA_MAC, 6);
-    peerInfo.channel = 0;   // 0 = current Wi-Fi channel
-    peerInfo.encrypt = false;
-
-    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
-        Serial.println("Failed to add ESP-NOW peer!");
-        while (true) { delay(1000); }
-    }
-
-    memcpy(peerInfo.peer_addr, Vehicle::LILYGO_WORKLIGHT_MAC, 6);
-    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
-        Serial.println("Failed to add work lights peer!");
-    }
-
-    memcpy(peerInfo.peer_addr, Vehicle::SHELLY_BRIDGE_MAC, 6);
-    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
-        Serial.println("Failed to add Shelly bridge peer!");
-    }
-
-    start_time  = millis();
-    last_update = start_time;
-    return true;
-}
-
-void loop() {
   static uint32_t last = millis();
+  static uint32_t last_keepalive = 0;
   uint32_t now = millis();
   lv_tick_inc(now - last);
   last = now;
 
-  Contracts::BmsPacket bms = {};
-  bool updateBms = false;
-  portENTER_CRITICAL(&g_bmsMux);
-  if (g_bmsPending) {
-    bms = g_pendingBms;
-    g_bmsPending = false;
-    updateBms = true;
-  }
-  portEXIT_CRITICAL(&g_bmsMux);
-
-  if (updateBms) {
-    setSocPercent(bms.soc_percent);
-    setRemainingAh(bms.remaining / 100.0f);
-    setChargeCurrentA(bms.amps / 100.0f);
-  }
-
-  Contracts::WorkLightsStatusPacket workLights = {};
-  Contracts::LightsStatusPacket lights = {};
-  bool updateWorkLights = false;
-  bool updateLights = false;
-  portENTER_CRITICAL(&g_lightsMux);
-  if (g_workLightsPending) {
-    workLights = g_pendingWorkLights;
-    g_workLightsPending = false;
-    updateWorkLights = true;
-  }
-  if (g_lightsPending) {
-    lights = g_pendingLights;
-    g_lightsPending = false;
-    updateLights = true;
-  }
-  portEXIT_CRITICAL(&g_lightsMux);
-
-  if (updateWorkLights) {
-    setLightState(LightGroup::Exterior, 0, workLights.relay1);
-    setLightState(LightGroup::Exterior, 1, workLights.relay2);
-    setLightState(LightGroup::Exterior, 2, workLights.relay3);
-    setLightState(LightGroup::Exterior, 3, workLights.relay4);
-  }
-
-  if (updateLights) {
-    setLightState(LightGroup::Interior, 0, lights.zone1);
-    setLightState(LightGroup::Interior, 1, lights.zone2);
-    setLightState(LightGroup::Interior, 2, lights.zone3);
-    setLightState(LightGroup::Interior, 3, lights.zone4);
-  }
-
+  apply_received();
+  uint32_t t0 = micros();
   lv_timer_handler();
+  if (report_refresh && micros() - t0 > 20000) {
+    Serial.printf("RENDER %u ms, flush %u ms\n", (unsigned)((micros() - t0) / 1000), (unsigned)(flush_us / 1000));
+  }
+  flush_us = 0;
   espnow_retry_poll();
+
+  if (espnow_ready && now - last_keepalive >= KEEPALIVE_MS) {
+    last_keepalive = now;
+    send_keepalives();
+  }
+
+  handle_serial();
   delay(5);
 }

@@ -8,9 +8,17 @@ using namespace Contracts;
 
 static const int RELAY_PINS[4] = {21, 19, 18, 5};
 static const int INPUT_PINS[4] = {22, 23, 32, 33};
+
+// The side LED next to the programming header: steady on = running; a short off-flicker on
+// each command or button press; fast blink = ESP-NOW failed to start (no commands arrive)
+static const int LED_PIN = 25;   // active low
+static const uint32_t FLICKER_MS = 150;
+static bool ready = false;
+static volatile uint32_t flickerSince = 0;   // 0 = no flicker
 static int enabled[4] = {false, false, false, false};
 static const uint8_t broadcast_mac[] = {0xff,0xff,0xff,0xff,0xff,0xff};
 unsigned long lastUpdate = 0;
+static volatile bool statusDue = false;   // a command changed a relay: report it from loop()
 const unsigned long updateInterval = 5000;
 
 void toggleRelay(uint16_t which)
@@ -40,6 +48,7 @@ void setRelay(uint16_t which, int16_t state)
 void onReceive(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len)
 {
   WorkLightsSwitchPacket pkt;
+  if (len != (int)sizeof(pkt)) return;
   memcpy(&pkt, incomingData, sizeof(pkt));
 
   if (pkt.type != TYPE_WORKLIGHT_SWITCH) {
@@ -53,8 +62,11 @@ void onReceive(const esp_now_recv_info_t *info, const uint8_t *incomingData, int
   Serial.print(pkt.input);
   Serial.println(pkt.state);
 
-  if (pkt.input >= 1 && pkt.input <= 4)
+  if (pkt.input >= 1 && pkt.input <= 4) {
     setRelay(pkt.input - 1, pkt.state);
+    statusDue = true;   // the displays (and the monitor's light test) see the change at once
+    flickerSince = millis() | 1;
+  }
 }
 
 void sendUpdate()
@@ -77,6 +89,8 @@ void setup()
 {
   Serial.begin(115200);
   Serial.println("Work lights controller");
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, HIGH);   // off (active low)
 
   for (int i = 0; i < 4; i++)
   {
@@ -120,12 +134,31 @@ void setup()
     return;
   }
 
+  ready = true;
   Serial.println("✅ Setup complete");
-} 
+}
+
+static void updateLed()
+{
+  uint32_t now = millis();
+  bool on;
+  if (!ready) {
+    on = (now / 125) % 2;   // fast blink: no ESP-NOW
+  } else if (flickerSince && now - flickerSince < FLICKER_MS) {
+    on = false;
+  } else {
+    flickerSince = 0;
+    on = true;
+  }
+  digitalWrite(LED_PIN, on ? LOW : HIGH);   // active low
+}
 
 void loop()
 {
-  if (millis() - lastUpdate >= updateInterval) {
+  updateLed();
+
+  if (statusDue || millis() - lastUpdate >= updateInterval) {
+    statusDue = false;
     lastUpdate = millis();
     sendUpdate();
   }
@@ -135,6 +168,8 @@ void loop()
     if (digitalRead(INPUT_PINS[i]) == LOW) {
       Serial.print("Input active:");
       Serial.println(i);
+      flickerSince = millis() | 1;
+      updateLed();
       toggleRelay(i);
       delay(1000);
       return;

@@ -4,7 +4,7 @@
 // (ESP-NOW destinations, BLE sensor addresses, TPMS sensor IDs).
 //
 // - Sketches used in only one vehicle define it themselves in their ContractsInclude.hpp.
-// - Shared connectors (BMS, Gyro, TPMS) get it from the build: flash.ps1 passes
+// - Shared connectors (BMS, Gyro, TPMS, Current, PowerStation) get it from the build: flash.ps1 passes
 //   -DVEHICLE_TOYOTA or -DVEHICLE_VOLVO. For Arduino IDE builds, see VehicleSelect.hpp.
 
 #include "VehicleSelect.hpp"

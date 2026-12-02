@@ -16,11 +16,15 @@ flowchart LR
     TPMS["TPMS sensors (6)"]
     WT["WT901 IMU"]
     JBD["JBD BMS"]
+    RD["REDARC BCDC Alpha"]
+    HS["WBMS current sensor (24 V)"]
+    AP["ALLPOWERS R600 (optional)"]
   end
   subgraph Connectors
     TC["TpmsConnector"]
     GC["GyroConnector"]
     BC["BmsConnector"]
+    PW["PowerConnector (in testing)"]
   end
   subgraph Displays
     VM["VolvoMonitor"]
@@ -29,10 +33,15 @@ flowchart LR
   TPMS -- "BLE advert" --> TC
   WT -- "BLE GATT" --> GC
   JBD -- "BLE GATT" --> BC
+  JBD -. "BLE GATT (replaces BmsConnector)" .-> PW
+  RD -- "BLE GATT (bonded)" --> PW
+  HS -- "BLE GATT" --> PW
+  AP -- "BLE GATT" --> PW
   TC -- "TPMS" --> VM
   GC -- "GYRO_ANGLE" --> VM
   BC -. "BMS (broadcast)" .-> VM
   BC -. "BMS (broadcast)" .-> CP
+  PW -. "BMS, REDARC, CURRENT, POWER_STATION (broadcast)" .-> VM
 ```
 
 Solid ESP-NOW arrows are unicast; dotted arrows are broadcasts.
@@ -70,7 +79,8 @@ flowchart LR
 | [TpmsConnector](src/TpmsConnector/README.md) | ESP32 | TPMS gateway | BLE scan (`TPMS*` adverts) | ESP-NOW unicast to VolvoMonitor |
 | [GyroConnector](src/GyroConnector/README.md) | ESP32 | Attitude gateway | BLE GATT to WT901 | ESP-NOW unicast to VolvoMonitor |
 | [BmsConnector](src/BmsConnector/README.md) | ESP32 | House battery gateway | BLE GATT to JBD BMS | ESP-NOW broadcast to both displays |
-| [VolvoMonitor](src/VolvoMonitor/README.md) | ESP32-S3, 480×800 | Dashboard: tyres, attitude, power, camera | ESP-NOW | ESP-NOW unicast commands |
+| [PowerConnector](src/PowerConnector/README.md) | ESP32 | In testing, to replace BmsConnector: BMS, REDARC charger, 24 V current sensor, optional power station on one board | BLE GATT to each device | ESP-NOW broadcast to both displays |
+| [VolvoMonitor](src/VolvoMonitor/README.md) | ESP32-S3, 800×480 | Dashboard: tyres, attitude, lights, camera selection, self-check | ESP-NOW | ESP-NOW unicast commands |
 | [VolvoControlPanel](src/VolvoControlPanel/README.md) | ESP32-S3 Waveshare RGB LCD | Camper control panel: battery, lights | ESP-NOW | ESP-NOW unicast commands; power relay (GPIO 6) |
 | [VolvoCameraController](src/VolvoCameraController/README.md) | LilyGO, 4 relays | Camera input selector | ESP-NOW | 4 relays |
 | [VolvoWorkLightsController](src/VolvoWorkLightsController/README.md) | LilyGO, 4 relays | Exterior work lights | ESP-NOW, 4 buttons | 4 relays; ESP-NOW broadcast status |
@@ -93,6 +103,7 @@ The camera LilyGO (VolvoCameraController) is still powered constantly and will m
 | TPMS sensors → TpmsConnector | BLE advertising (active scan) | Name prefix `TPMS` | Vendor advert, fixed offsets | 120 s scans restarted every 5 s |
 | WT901 → GyroConnector | BLE GATT notify + write (FFE5/FFE4/FFE9) | `Vehicle::GYRO_BLE_MAC` (random) | WitMotion 20-byte frames, `0x55` sync | Reconnect in `loop()` |
 | JBD BMS → BmsConnector | BLE GATT notify + write (FF00/FF01/FF02) | `Vehicle::BMS_BLE_MAC` (public) | JBD `DD … 77` frames | State machine, 5 s retry |
+| Power devices → PowerConnector | BLE GATT, one link each (at most 3 on a classic ESP32); REDARC bonded | `Vehicle::*_BLE_MAC` | Per device, see its README | One connection attempt at a time; 5 s retry (30 s for the optional power station) |
 | TpmsConnector, GyroConnector → VolvoMonitor | ESP-NOW unicast | `Vehicle::DISPLAY_MAC` | Packed struct | Radio ACK; TPMS re-sent every 5 s |
 | BmsConnector → both displays | ESP-NOW broadcast | `Vehicle::BMS_DEST_MAC` = broadcast | Packed struct | Re-sent every 1 s |
 | VolvoMonitor → camera controller | ESP-NOW unicast | `LILYGO_CAMERA_MAC` | Packed struct | `espnow_retry`, up to 5 retries |
@@ -151,7 +162,7 @@ The first UART byte wakes the ShellyConnector from light sleep. It discards what
 
 ## Known issues
 
-- **No authentication or encryption.** Any nearby device can inject a `CAMERA_SELECT` or `LIGHT_SWITCH` packet. VolvoCameraController does not even check `type` or `len`.
+- **No authentication or encryption.** Any nearby device can inject a `CAMERA_SELECT` or `LIGHT_SWITCH` packet.
 - **Gyro height units.** `GyroAnglePacket.height` is filled with whole metres, but the comment says centimetres.
 - **Unused items.** `TYPE_SHELLY_BRIDGE_KEEPALIVE`, `WakeUpPacket`, `S3_7_INCH_MAC`, and the Shelly bridge's `bridgeEnabled` / `KEEPALIVE_TIMEOUT_MS`.
 - **Board settings.** The Volvo entries in [`src/boards.json`](src/boards.json) have no `fqbn` yet. VolvoMonitor needs a larger app partition than the 1.25 MB default.

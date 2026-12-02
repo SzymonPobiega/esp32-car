@@ -26,6 +26,9 @@ namespace Contracts {
   static constexpr int16_t TYPE_HEATER_COMMAND = 0x0E;
   static constexpr int16_t TYPE_OBD_COMMAND = 0x0F;
   static constexpr int16_t TYPE_MAINTENANCE_COMMAND = 0x10;
+  static constexpr int16_t TYPE_CURRENT = 0x11;
+  static constexpr int16_t TYPE_POWER_STATION = 0x12;
+  static constexpr int16_t TYPE_REDARC = 0x13;
   static constexpr int16_t TYPE_SHELLY_BRIDGE_KEEPALIVE = 0x41;
 
   // Node addresses and other per-vehicle values live in Shared/Vehicle.hpp
@@ -87,6 +90,44 @@ namespace Contracts {
     int16_t soc_percent;    // percent
     int16_t remaining;     // centi-amp-h
     int16_t temp; //deci-deg
+  };
+
+  // PowerConnector: the hall-effect current/voltage sensor on the 24 V side
+  struct PACKED CurrentPacket {
+    int16_t type;
+    int16_t deci_amps;   // 0.1 A, signed (negative = the sensor's reverse direction)
+    int16_t deci_volts;  // 0.1 V, from the sensor's voltage sense wire
+    int16_t flags;       // raw direction byte from the sensor (0 = forward), for decoding
+  };
+
+  // PowerConnector: ALLPOWERS power station (R600) status
+  static constexpr int16_t PS_OUT_DC = 0x01;      // outputs bits, as the station reports them
+  static constexpr int16_t PS_OUT_AC = 0x02;
+  static constexpr int16_t PS_OUT_LIGHT = 0x10;
+  struct PACKED PowerStationPacket {
+    int16_t type;
+    int16_t soc_percent;
+    int16_t input_w;        // total input (charging) power, W
+    int16_t output_w;       // total output power, W
+    int16_t remaining_min;  // station's estimate: to empty, or to full while charging
+    int16_t outputs;        // PS_OUT_* bits
+  };
+
+  // PowerConnector: REDARC BCDC Alpha DC-DC / solar charger (RBUS over BLE).
+  // Volts in 0.01 V, amps in 0.01 A; REDARC_NA when the charger reports "not available".
+  static constexpr int16_t REDARC_NA = INT16_MIN;
+  struct PACKED RedarcPacket {
+    int16_t type;
+    int16_t stage;       // 0 not charging, 1 desulphation, 2 soft start, 3 boost, 4 absorption,
+                         // 5 battery test, 6 equalise, 7 float, 8 maintenance, 9 recovery,
+                         // 10 charge back, 13 limp mode
+    int16_t mode;        // 0 touring, 1 storage
+    int16_t dc_in_cv;    // alternator / DC input
+    int16_t dc_in_ca;
+    int16_t solar_cv;
+    int16_t solar_ca;
+    int16_t out_cv;      // charger output to the house battery
+    int16_t out_ca;
   };
 
   struct PACKED GyroHeightPacket {
@@ -251,6 +292,7 @@ namespace Contracts {
   static constexpr int16_t MAINT_OBD = 0x04;
   static constexpr int16_t MAINT_GYRO = 0x08;
   static constexpr int16_t MAINT_HEATER = 0x10;
+  static constexpr int16_t MAINT_POWER = 0x20;    // PowerConnector (also answers MAINT_BMS)
   struct PACKED MaintenanceCommandPacket {
     int16_t type;
     int16_t targets;   // MAINT_* bits; a connector acts when its own bit is set
@@ -277,4 +319,7 @@ namespace Contracts {
   static_assert(sizeof(GyroHeightPacket) == 4, "GyroHeightPacket must be 4 bytes");
   static_assert(sizeof(TpmsPacket) == 16, "TpmsPacket must be 16 bytes");
   static_assert(sizeof(BmsPacket) == 12, "BmsPacket must be 12 bytes");
+  static_assert(sizeof(CurrentPacket) == 8, "CurrentPacket must be 8 bytes");
+  static_assert(sizeof(PowerStationPacket) == 12, "PowerStationPacket must be 12 bytes");
+  static_assert(sizeof(RedarcPacket) == 18, "RedarcPacket must be 18 bytes");
 }

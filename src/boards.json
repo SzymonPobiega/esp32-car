@@ -7,12 +7,6 @@
       "sketch": "",
       "fqbn": ""
     },
-    "38:3e:51:59:1d:f0": {
-      "name": "Spare ESP32 (CarHub bench rig)",
-      "vehicle": "Toyota",
-      "sketch": "CarHubRig",
-      "fqbn": "esp32:esp32:esp32"
-    },
     "30:ed:a0:e2:35:14": {
       "name": "Toyota dashboard (P4)",
       "vehicle": "Toyota",
@@ -55,11 +49,17 @@
       "sketch": "GyroConnector",
       "fqbn": "esp32:esp32:esp32:PartitionScheme=min_spiffs"
     },
+    "38:3e:51:59:1d:f0": {
+      "name": "Spare ESP32: Power connector test board (also the CarHub bench rig: sketch CarHubRig, fqbn esp32:esp32:esp32)",
+      "vehicle": "Toyota",
+      "sketch": "PowerConnector",
+      "fqbn": "esp32:esp32:esp32:PartitionScheme=min_spiffs"
+    },
     "50:78:7d:13:22:f8": {
       "name": "Volvo monitor (5\" S3)",
       "vehicle": "Volvo",
       "sketch": "VolvoMonitor",
-      "fqbn": ""
+      "fqbn": "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=4M,PartitionScheme=huge_app"
     },
     "d0:cf:13:06:79:a0": {
       "name": "Volvo 7\" S3 display",
@@ -71,13 +71,13 @@
       "name": "Volvo camera controller (LilyGO)",
       "vehicle": "Volvo",
       "sketch": "VolvoCameraController",
-      "fqbn": ""
+      "fqbn": "esp32:esp32:esp32"
     },
     "e0:8c:fe:75:da:54": {
       "name": "Volvo work lights controller (LilyGO)",
       "vehicle": "Volvo",
       "sketch": "VolvoWorkLightsController",
-      "fqbn": ""
+      "fqbn": "esp32:esp32:esp32"
     },
     "d4:e9:f4:a8:7e:34": {
       "name": "Volvo Shelly bridge",

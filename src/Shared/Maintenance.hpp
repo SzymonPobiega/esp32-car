@@ -72,8 +72,8 @@ namespace Maintenance {
     Contracts::MaintenanceCommandPacket cmd;
     memcpy(&cmd, data, sizeof(cmd));
     if (cmd.type != Contracts::TYPE_MAINTENANCE_COMMAND) return false;
-    // Only the dashboard (through the modem) may start it
-    if (memcmp(info->src_addr, Vehicle::MODEM_MAC, 6) != 0) return true;
+    // Only the dashboard may start it
+    if (memcmp(info->src_addr, Vehicle::MAINTENANCE_SENDER_MAC, 6) != 0) return true;
     if ((cmd.targets & role) && cmd.command == Contracts::MAINT_CMD_ENTER && configured()) requested = true;
     return true;
   }
