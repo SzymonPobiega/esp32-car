@@ -1,0 +1,341 @@
+# Toyota CarHub in Home Assistant, over Meshtastic. Setup: ../README.md
+#
+# Two placeholders to fill in:
+#   !0fd8b440          the CarHub's Meshtastic node id (derived from the T-Beam's MAC; check with `meshtastic --info`)
+#   CARHUB_DEVICE_ID   the HA device id of the CarHub node, in script.toyota_carhub_send
+
+input_boolean:
+  toyota_carhub_polling:
+    name: Toyota polling
+    icon: mdi:sync
+    initial: true
+
+input_datetime:
+  toyota_morning_time:
+    name: Toyota morning run
+    has_date: false
+    has_time: true
+    icon: mdi:alarm
+
+script:
+  # The one place that talks to the CarHub. Queued and spaced so commands don't pile up on the air.
+  toyota_carhub_send:
+    alias: Toyota CarHub send
+    mode: queued
+    max: 5
+    fields:
+      message:
+        description: CarHub text command (see the CarHub README)
+        example: heat on
+        required: true
+        selector:
+          text:
+    sequence:
+      - action: meshtastic.send_direct_message
+        data:
+          to: CARHUB_DEVICE_ID
+          message: "{{ message }}"
+          ack: true
+      - delay: 3
+
+  toyota_carhub_refresh:
+    alias: Toyota refresh
+    icon: mdi:refresh
+    mode: single
+    sequence:
+      - action: script.turn_on
+        target:
+          entity_id: script.toyota_carhub_send
+        data:
+          variables:
+            message: ha
+
+  toyota_morning_set_time:
+    alias: Toyota set morning run time
+    icon: mdi:alarm-check
+    mode: single
+    sequence:
+      - action: script.turn_on
+        target:
+          entity_id: script.toyota_carhub_send
+        data:
+          variables:
+            message: "morning {{ states('input_datetime.toyota_morning_time')[:5] }}"
+
+automation:
+  # Every 10 minutes, every 2 while the heater is burning
+  - id: toyota_carhub_poll
+    alias: Toyota CarHub poll
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: /2
+    conditions:
+      - condition: state
+        entity_id: input_boolean.toyota_carhub_polling
+        state: "on"
+      - condition: template
+        value_template: >
+          {{ now().minute % 10 == 0
+             or states('sensor.toyota_heater') in ['igniting', 'running', 'heating', 'cooldown'] }}
+    actions:
+      - action: script.toyota_carhub_refresh
+
+  # A command reply or an alert from the car means something changed: ask for the new status
+  - id: toyota_carhub_refresh_after_reply
+    alias: Toyota CarHub refresh after a reply
+    mode: single
+    triggers:
+      - trigger: event
+        event_type: meshtastic_api_text_message
+    conditions:
+      - condition: template
+        value_template: >
+          {{ trigger.event.data.data.from_id == '!0fd8b440'
+             and trigger.event.data.data.message is not match('ha[0-9] ') }}
+    actions:
+      - delay: 5
+      - action: script.toyota_carhub_refresh
+
+template:
+  # The latest `ha` report, merged key by key (a lost message only loses its own keys). Ages become timestamps.
+  - triggers:
+      - trigger: event
+        event_type: meshtastic_api_text_message
+    conditions:
+      - condition: template
+        value_template: >
+          {{ trigger.event.data.data.from_id == '!0fd8b440'
+             and trigger.event.data.data.message is match('ha[0-9] ') }}
+    sensor:
+      - name: Toyota CarHub report
+        unique_id: toyota_carhub_report
+        icon: mdi:car-connected
+        device_class: timestamp
+        state: "{{ now().isoformat() }}"
+        attributes:
+          kv: >
+            {% set old = this.attributes.kv if this.attributes.kv is mapping else {} %}
+            {% set ns = namespace(pairs=[]) %}
+            {% for tok in trigger.event.data.data.message.split() if '=' in tok %}
+              {% set k, v = tok.split('=', 1) %}
+              {% if k in ['ba', 'ga', 'ha', 'ta', 'la'] %}
+                {% set ns.pairs = ns.pairs + [(k ~ '_at', none if v == '-' else (now() - timedelta(seconds=v | int)).isoformat())] %}
+              {% else %}
+                {% set ns.pairs = ns.pairs + [(k, none if v == '-' else v)] %}
+              {% endif %}
+            {% endfor %}
+            {{ dict(old.items() | list + ns.pairs) }}
+
+  # Command replies and alerts, as text (the logbook keeps the history)
+  - triggers:
+      - trigger: event
+        event_type: meshtastic_api_text_message
+    conditions:
+      - condition: template
+        value_template: >
+          {{ trigger.event.data.data.from_id == '!0fd8b440'
+             and trigger.event.data.data.message is not match('ha[0-9] ') }}
+    sensor:
+      - name: Toyota CarHub message
+        unique_id: toyota_carhub_message
+        icon: mdi:message-text
+        state: "{{ trigger.event.data.data.message[:255] }}"
+        attributes:
+          received: "{{ now().isoformat() }}"
+
+  - sensor:
+      - name: Toyota house battery
+        unique_id: toyota_soc
+        device_class: battery
+        state_class: measurement
+        unit_of_measurement: "%"
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('soc') }}"
+      - name: Toyota house battery voltage
+        unique_id: toyota_battery_voltage
+        device_class: voltage
+        state_class: measurement
+        unit_of_measurement: V
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('v') }}"
+      - name: Toyota house battery current
+        unique_id: toyota_battery_current
+        device_class: current
+        state_class: measurement
+        unit_of_measurement: A
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('a') }}"
+      - name: Toyota house battery temperature
+        unique_id: toyota_battery_temperature
+        device_class: temperature
+        state_class: measurement
+        unit_of_measurement: °C
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('bt') }}"
+      - name: Toyota battery reading
+        unique_id: toyota_battery_at
+        device_class: timestamp
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('ba_at') }}"
+
+      - name: Toyota heater
+        unique_id: toyota_heater
+        icon: mdi:radiator
+        device_class: enum
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('h') }}"
+      - name: Toyota heater mode
+        unique_id: toyota_heater_mode
+        icon: mdi:tune
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('hm') }}"
+      - name: Toyota cabin temperature
+        unique_id: toyota_cabin_temperature
+        device_class: temperature
+        state_class: measurement
+        unit_of_measurement: °C
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('hc') }}"
+      - name: Toyota heater case temperature
+        unique_id: toyota_heater_case_temperature
+        device_class: temperature
+        state_class: measurement
+        unit_of_measurement: °C
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('hx') }}"
+      - name: Toyota heater reading
+        unique_id: toyota_heater_at
+        device_class: timestamp
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('ha_at') }}"
+      - name: Toyota morning run at
+        unique_id: toyota_morning_at
+        icon: mdi:alarm
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('ma') }}"
+      - name: Toyota morning run state
+        unique_id: toyota_morning_state
+        icon: mdi:progress-clock
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('mr') }}"
+
+      - name: Toyota tyre FL
+        unique_id: toyota_tyre_fl
+        device_class: pressure
+        state_class: measurement
+        unit_of_measurement: bar
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('fl') }}"
+      - name: Toyota tyre FR
+        unique_id: toyota_tyre_fr
+        device_class: pressure
+        state_class: measurement
+        unit_of_measurement: bar
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('fr') }}"
+      - name: Toyota tyre RL
+        unique_id: toyota_tyre_rl
+        device_class: pressure
+        state_class: measurement
+        unit_of_measurement: bar
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('rl') }}"
+      - name: Toyota tyre RR
+        unique_id: toyota_tyre_rr
+        device_class: pressure
+        state_class: measurement
+        unit_of_measurement: bar
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('rr') }}"
+      - name: Toyota tyres reading
+        unique_id: toyota_tyres_at
+        device_class: timestamp
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('ta_at') }}"
+
+      - name: Toyota pitch
+        unique_id: toyota_pitch
+        icon: mdi:angle-acute
+        state_class: measurement
+        unit_of_measurement: °
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('p') }}"
+      - name: Toyota roll
+        unique_id: toyota_roll
+        icon: mdi:angle-acute
+        state_class: measurement
+        unit_of_measurement: °
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('r') }}"
+
+      # State: when the fix was taken. The map card uses the latitude / longitude attributes.
+      - name: Toyota position
+        unique_id: toyota_position
+        icon: mdi:car
+        device_class: timestamp
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('la_at') }}"
+        attributes:
+          latitude: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('lat') | float(none) }}"
+          longitude: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('lon') | float(none) }}"
+
+  - binary_sensor:
+      - name: Toyota ignition
+        unique_id: toyota_ignition
+        icon: mdi:key-variant
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('ign') == '1' }}"
+
+  # Controls. Their state follows the CarHub's reports, so it settles at the refresh after the command.
+  - switch:
+      - name: Toyota heater power
+        unique_id: toyota_heater_power
+        icon: mdi:fire
+        state: "{{ states('sensor.toyota_heater') in ['igniting', 'running', 'heating'] }}"
+        turn_on:
+          - action: script.turn_on
+            target:
+              entity_id: script.toyota_carhub_send
+            data:
+              variables:
+                message: heat on
+        turn_off:
+          - action: script.turn_on
+            target:
+              entity_id: script.toyota_carhub_send
+            data:
+              variables:
+                message: heat off
+      - name: Toyota morning run armed
+        unique_id: toyota_morning_armed
+        icon: mdi:alarm-check
+        state: "{{ (state_attr('sensor.toyota_carhub_report', 'kv') or {}).get('mon') == '1' }}"
+        turn_on:
+          - action: script.turn_on
+            target:
+              entity_id: script.toyota_carhub_send
+            data:
+              variables:
+                message: morning on
+        turn_off:
+          - action: script.turn_on
+            target:
+              entity_id: script.toyota_carhub_send
+            data:
+              variables:
+                message: morning off
+
+  - number:
+      - name: Toyota heater level
+        unique_id: toyota_heater_level
+        icon: mdi:fire-circle
+        min: 1
+        max: 6
+        step: 1
+        state: >
+          {% set kv = state_attr('sensor.toyota_carhub_report', 'kv') or {} %}
+          {{ kv.get('hs') | int(none) if kv.get('hm') == 'level' else none }}
+        set_value:
+          - action: script.turn_on
+            target:
+              entity_id: script.toyota_carhub_send
+            data:
+              variables:
+                message: "heat level {{ value | int }}"
+      - name: Toyota heater target temperature
+        unique_id: toyota_heater_target
+        icon: mdi:thermometer
+        min: 5
+        max: 35
+        step: 1
+        unit_of_measurement: °C
+        state: >
+          {% set kv = state_attr('sensor.toyota_carhub_report', 'kv') or {} %}
+          {{ kv.get('hs') | int(none) if kv.get('hm') == 'temp' else none }}
+        set_value:
+          - action: script.turn_on
+            target:
+              entity_id: script.toyota_carhub_send
+            data:
+              variables:
+                message: "heat temp {{ value | int }}"

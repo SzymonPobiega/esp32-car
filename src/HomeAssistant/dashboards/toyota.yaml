@@ -1,0 +1,203 @@
+# Toyota view. Paste into a dashboard: Edit dashboard > three dots > Raw configuration editor,
+# under `views:` (or add a new view and paste this into its YAML editor).
+title: Toyota
+path: toyota
+icon: mdi:car
+type: sections
+max_columns: 3
+sections:
+  - type: grid
+    cards:
+      - type: heading
+        heading: Toyota
+        badges:
+          - type: entity
+            entity: binary_sensor.toyota_ignition
+            show_state: true
+          - type: entity
+            entity: sensor.toyota_carhub_report
+            show_state: true
+      - type: tile
+        entity: sensor.toyota_carhub_report
+        name: Last report
+        icon: mdi:car-connected
+        tap_action:
+          action: perform-action
+          perform_action: script.toyota_carhub_refresh
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: input_boolean.toyota_carhub_polling
+        name: Polling
+        grid_options:
+          columns: 6
+      - type: markdown
+        content: >
+          **{{ states('sensor.toyota_carhub_message') }}**
+
+          {% set at = state_attr('sensor.toyota_carhub_message', 'received') %}
+          <small>{{ relative_time(as_datetime(at)) ~ ' ago' if at else 'No messages yet' }}</small>
+
+  - type: grid
+    cards:
+      - type: heading
+        heading: Heater
+        badges:
+          - type: entity
+            entity: sensor.toyota_heater_reading
+            show_state: true
+      - type: tile
+        entity: switch.toyota_heater_power
+        name: Heater
+        state_content:
+          - state
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_heater
+        name: State
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_cabin_temperature
+        name: Cabin
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_heater_case_temperature
+        name: Case
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: number.toyota_heater_level
+        name: Level
+        features:
+          - type: numeric-input
+            style: buttons
+      - type: tile
+        entity: number.toyota_heater_target_temperature
+        name: Thermostat
+        features:
+          - type: numeric-input
+            style: buttons
+      - type: heading
+        heading: Morning run
+        heading_style: subtitle
+      - type: tile
+        entity: switch.toyota_morning_run_armed
+        name: Armed
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_morning_run_at
+        name: At
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_morning_run_state
+        name: Last run
+      - type: entities
+        entities:
+          - entity: input_datetime.toyota_morning_time
+            name: New time
+          - type: button
+            name: Send new time
+            icon: mdi:send
+            action_name: Send
+            tap_action:
+              action: perform-action
+              perform_action: script.toyota_morning_set_time
+
+  - type: grid
+    cards:
+      - type: heading
+        heading: House battery
+        badges:
+          - type: entity
+            entity: sensor.toyota_battery_reading
+            show_state: true
+      - type: gauge
+        entity: sensor.toyota_house_battery
+        name: Charge
+        min: 0
+        max: 100
+        needle: true
+        severity:
+          red: 0
+          yellow: 20
+          green: 40
+      - type: tile
+        entity: sensor.toyota_house_battery_voltage
+        name: Voltage
+        grid_options:
+          columns: 4
+      - type: tile
+        entity: sensor.toyota_house_battery_current
+        name: Current
+        grid_options:
+          columns: 4
+      - type: tile
+        entity: sensor.toyota_house_battery_temperature
+        name: Temp
+        grid_options:
+          columns: 4
+      - type: history-graph
+        hours_to_show: 48
+        entities:
+          - entity: sensor.toyota_house_battery
+            name: Charge
+
+  - type: grid
+    cards:
+      - type: heading
+        heading: Tyres
+        badges:
+          - type: entity
+            entity: sensor.toyota_tyres_reading
+            show_state: true
+      - type: tile
+        entity: sensor.toyota_tyre_fl
+        name: Front left
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_tyre_fr
+        name: Front right
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_tyre_rl
+        name: Rear left
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_tyre_rr
+        name: Rear right
+        grid_options:
+          columns: 6
+      - type: heading
+        heading: Attitude
+        heading_style: subtitle
+      - type: tile
+        entity: sensor.toyota_pitch
+        name: Pitch
+        grid_options:
+          columns: 6
+      - type: tile
+        entity: sensor.toyota_roll
+        name: Roll
+        grid_options:
+          columns: 6
+
+  - type: grid
+    cards:
+      - type: heading
+        heading: Position
+        badges:
+          - type: entity
+            entity: sensor.toyota_position
+            show_state: true
+      - type: map
+        entities:
+          - entity: sensor.toyota_position
+        default_zoom: 15
