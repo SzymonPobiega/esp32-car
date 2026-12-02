@@ -27,6 +27,8 @@ static uint32_t lastGyroPublishMs = 0;
 static constexpr uint32_t GYRO_PUBLISH_INTERVAL_MS = 1000;
 
 static std::vector<uint8_t> rxBuf;
+static volatile uint32_t lastFrameMs = 0;   // last notification from the WT901
+static constexpr uint32_t STALE_MS = 5000;  // silent this long while connected -> reconnect
 static int16_t height;
 
 void onEspNowSent(const wifi_tx_info_t* tx_info, esp_now_send_status_t status) {
@@ -205,6 +207,7 @@ static void consumeFrames() {
 
 static void onNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   //printHex(data, len);
+  lastFrameMs = millis();
   rxBuf.insert(rxBuf.end(), data, data + len);
   consumeFrames();
 }
@@ -216,6 +219,16 @@ static void requestAltitude() {
     chWrite->writeValue(cmd, sizeof(cmd), false);
 
     Serial.println("Requested pressure + altitude");
+}
+
+// Any failure after the link is up: drop it so loop() retries from scratch
+// instead of staying "connected" with nothing subscribed.
+static bool abandon(const char* why) {
+  Serial.println(why);
+  chNotify = nullptr;
+  chWrite = nullptr;
+  if (client && client->isConnected()) client->disconnect();
+  return false;
 }
 
 static bool connectWT901() {
@@ -236,40 +249,36 @@ static bool connectWT901() {
 
   NimBLERemoteService* svc = client->getService(SVC_FFE5);
   if (!svc) {
-    Serial.println("❌ FFE5 service not found");
-    return false;
+    return abandon("❌ FFE5 service not found");
   }
 
   chNotify = svc->getCharacteristic(CH_FFE4);
   if (!chNotify) {
-    Serial.println("❌ FFE4 notify characteristic not found");
-    return false;
+    return abandon("❌ FFE4 notify characteristic not found");
   }
 
   if (!chNotify->canNotify()) {
-    Serial.println("❌ FFE4 has no notify");
-    return false;
+    return abandon("❌ FFE4 has no notify");
   }
 
   Serial.println("Subscribing to FFE4 notify...");
   if (!chNotify->subscribe(true, onNotify)) {
-    Serial.println("❌ Subscribe failed");
-    return false;
+    return abandon("❌ Subscribe failed");
   }
 
   Serial.println("✅ Connected + subscribed (WT901)");
 
   chWrite = svc->getCharacteristic("0000FFE9-0000-1000-8000-00805F9A34FB");
   if (!chWrite) {
-      Serial.println("❌ FFE9 write characteristic not found");
-      return false;
+      return abandon("❌ FFE9 write characteristic not found");
   }
 
   if (!chWrite->canWrite()) {
-      Serial.println("❌ FFE9 not writable");
-      return false;
+      return abandon("❌ FFE9 not writable");
   }
 
+  rxBuf.clear();
+  lastFrameMs = millis();   // start the staleness clock
   return true;
 }
 
@@ -287,8 +296,10 @@ void loop() {
     return;
   }
 
-  if (!client || !client->isConnected()) {
+  if (!client || !client->isConnected() || !chWrite) {
      connectWT901();
+  } else if (millis() - lastFrameMs > STALE_MS) {
+    abandon("❌ No data from WT901 for 5 s, reconnecting");
   } else {
     requestAltitude();   // ask sensor
   }
