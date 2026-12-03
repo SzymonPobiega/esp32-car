@@ -1,7 +1,7 @@
 # Toyota CarHub in Home Assistant, over Meshtastic. Setup: ../README.md
 #
 # Two placeholders to fill in:
-#   !0fd8b440          the CarHub's Meshtastic node id (derived from the T-Beam's MAC; check with `meshtastic --info`)
+#   !d0377211          the CarHub's Meshtastic node id (the T-Beam "Toyota")
 #   CARHUB_DEVICE_ID   the HA device id of the CarHub node, in script.toyota_carhub_send
 
 input_boolean:
@@ -91,7 +91,7 @@ automation:
     conditions:
       - condition: template
         value_template: >
-          {{ trigger.event.data.data.from_id == '!0fd8b440'
+          {{ trigger.event.data.data.from_id == '!d0377211'
              and trigger.event.data.data.message is not match('ha[0-9] ') }}
     actions:
       - delay: 5
@@ -105,7 +105,7 @@ template:
     conditions:
       - condition: template
         value_template: >
-          {{ trigger.event.data.data.from_id == '!0fd8b440'
+          {{ trigger.event.data.data.from_id == '!d0377211'
              and trigger.event.data.data.message is match('ha[0-9] ') }}
     sensor:
       - name: Toyota CarHub report
@@ -134,7 +134,7 @@ template:
     conditions:
       - condition: template
         value_template: >
-          {{ trigger.event.data.data.from_id == '!0fd8b440'
+          {{ trigger.event.data.data.from_id == '!d0377211'
              and trigger.event.data.data.message is not match('ha[0-9] ') }}
     sensor:
       - name: Toyota CarHub message
@@ -308,13 +308,16 @@ template:
   - number:
       - name: Toyota heater level
         unique_id: toyota_heater_level
+        availability: >
+          {% set kv = state_attr('sensor.toyota_carhub_report', 'kv') or {} %}
+          {{ kv.get('hm') == 'level' and kv.get('hs') | int(0) >= 1 }}
         icon: mdi:fire-circle
         min: 1
         max: 6
         step: 1
         state: >
           {% set kv = state_attr('sensor.toyota_carhub_report', 'kv') or {} %}
-          {{ kv.get('hs') | int(none) if kv.get('hm') == 'level' else none }}
+          {{ kv.get('hs') | int(none) if kv.get('hm') == 'level' and kv.get('hs') | int(0) >= 1 else none }}
         set_value:
           - action: script.turn_on
             target:
@@ -324,6 +327,9 @@ template:
                 message: "heat level {{ value | int }}"
       - name: Toyota heater target temperature
         unique_id: toyota_heater_target
+        availability: >
+          {% set kv = state_attr('sensor.toyota_carhub_report', 'kv') or {} %}
+          {{ kv.get('hm') == 'temp' and kv.get('hs') | int(0) >= 5 }}
         icon: mdi:thermometer
         min: 5
         max: 35
@@ -331,7 +337,7 @@ template:
         unit_of_measurement: °C
         state: >
           {% set kv = state_attr('sensor.toyota_carhub_report', 'kv') or {} %}
-          {{ kv.get('hs') | int(none) if kv.get('hm') == 'temp' else none }}
+          {{ kv.get('hs') | int(none) if kv.get('hm') == 'temp' and kv.get('hs') | int(0) >= 5 else none }}
         set_value:
           - action: script.turn_on
             target:

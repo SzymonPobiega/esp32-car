@@ -62,7 +62,7 @@ The CarHub must run firmware that has the `ha` command (`help` lists it).
 
    Copy `packages/toyota_carhub.yaml` to `/config/packages/`.
 4. Fill in the placeholders in the package:
-   - `!0fd8b440`, the CarHub's node id (three places). It's derived from the T-Beam's MAC. Check it against `meshtastic --info` on the CarHub, or `from_id` in a received event.
+   - `!d0377211`, the CarHub's node id (three places), already filled in for the Toyota. For another CarHub, read it from `meshtastic --nodes` on the T3 or `from_id` in a received event.
    - `CARHUB_DEVICE_ID` in `script.toyota_carhub_send`. In Developer Tools > Actions, choose **Meshtastic: Send direct message**, pick the CarHub node in the UI, then switch to YAML mode to read the device id.
 5. Developer Tools > YAML > check the configuration, then restart.
 6. Add the view: open a dashboard, Edit > three dots > Raw configuration editor, and paste `dashboards/toyota.yaml` as an entry under `views:`.
